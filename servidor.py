@@ -24,13 +24,15 @@ PASTA_WEB = Path(__file__).resolve().parent / "web"
 TIPOS_EXTRA = {".wasm": "application/wasm", ".pck": "application/octet-stream",
                ".js": "text/javascript", ".html": "text/html; charset=utf-8"}
 
-def _resposta_http(status, corpo, tipo="text/plain; charset=utf-8"):
+def _resposta_http(status, corpo, tipo="text/plain; charset=utf-8", gzip_enc=False):
     if isinstance(corpo, str):
         corpo = corpo.encode()
-    headers = Headers([("Content-Type", tipo),
-                       ("Content-Length", str(len(corpo))),
-                       ("Cache-Control", "no-cache")])
-    return Response(status, "OK" if status == 200 else "Erro", headers, corpo)
+    hs = [("Content-Type", tipo),
+          ("Content-Length", str(len(corpo))),
+          ("Cache-Control", "no-cache")]
+    if gzip_enc:
+        hs.append(("Content-Encoding", "gzip"))
+    return Response(status, "OK" if status == 200 else "Erro", Headers(hs), corpo)
 
 def processar_http(conexao, requisicao):
     # None = deixa o upgrade WebSocket seguir; Response = responde HTTP puro.
@@ -40,7 +42,15 @@ def processar_http(conexao, requisicao):
     if caminho in ("", "/"):
         caminho = "/index.html"
     arquivo = (PASTA_WEB / caminho.lstrip("/")).resolve()
-    if PASTA_WEB.resolve() not in arquivo.parents or not arquivo.is_file():
+    if PASTA_WEB.resolve() not in arquivo.parents:
+        return _resposta_http(404, "ChessLands - nao encontrado")
+    # .wasm vai comprimido no repo (limite de upload): serve .gz com
+    # Content-Encoding gzip, o navegador descomprime sozinho.
+    gz = arquivo.with_name(arquivo.name + ".gz")
+    if not arquivo.is_file() and gz.is_file():
+        tipo = TIPOS_EXTRA.get(arquivo.suffix.lower()) or "application/octet-stream"
+        return _resposta_http(200, gz.read_bytes(), tipo, gzip_enc=True)
+    if not arquivo.is_file():
         return _resposta_http(404, "ChessLands - nao encontrado")
     tipo = TIPOS_EXTRA.get(arquivo.suffix.lower()) \
         or mimetypes.guess_type(arquivo.name)[0] or "application/octet-stream"
