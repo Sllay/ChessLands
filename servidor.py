@@ -9,9 +9,42 @@
 #   -> {"tipo":"lance_confirmado","de":..,"para":..,"fen":"..","resultado":""}
 #   ou {"tipo":"erro","mensagem":"Lance ilegal"}
 # Coordenadas do cliente: col 0-7 (a-h), lin 0-7 (0 = fileira 8, pretas).
-import asyncio, json, os, secrets, time
+import asyncio, json, mimetypes, os, secrets, time
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
 import chess
 import websockets
+from websockets.datastructures import Headers
+from websockets.http11 import Response
+
+# Export web do Godot servido no mesmo servico: GET / -> web/index.html,
+# GET /index.wasm etc. -> arquivos da pasta web/ ao lado deste arquivo.
+# Upgrade WebSocket continua caindo no handler de salas (tratar).
+PASTA_WEB = Path(__file__).resolve().parent / "web"
+TIPOS_EXTRA = {".wasm": "application/wasm", ".pck": "application/octet-stream",
+               ".js": "text/javascript", ".html": "text/html; charset=utf-8"}
+
+def _resposta_http(status, corpo, tipo="text/plain; charset=utf-8"):
+    if isinstance(corpo, str):
+        corpo = corpo.encode()
+    headers = Headers([("Content-Type", tipo),
+                       ("Content-Length", str(len(corpo))),
+                       ("Cache-Control", "no-cache")])
+    return Response(status, "OK" if status == 200 else "Erro", headers, corpo)
+
+def processar_http(conexao, requisicao):
+    # None = deixa o upgrade WebSocket seguir; Response = responde HTTP puro.
+    if "upgrade" in requisicao.headers.get("Connection", "").lower():
+        return None
+    caminho = unquote(urlsplit(requisicao.path).path)
+    if caminho in ("", "/"):
+        caminho = "/index.html"
+    arquivo = (PASTA_WEB / caminho.lstrip("/")).resolve()
+    if PASTA_WEB.resolve() not in arquivo.parents or not arquivo.is_file():
+        return _resposta_http(404, "ChessLands - nao encontrado")
+    tipo = TIPOS_EXTRA.get(arquivo.suffix.lower()) \
+        or mimetypes.guess_type(arquivo.name)[0] or "application/octet-stream"
+    return _resposta_http(200, arquivo.read_bytes(), tipo)
 
 MAX_MSG = 512          # bytes por mensagem
 MAX_SALAS = 200
@@ -165,7 +198,8 @@ def _eh_promocao(tabuleiro, de, para):
 
 async def main():
     porta = int(os.environ.get("PORT", "10000"))
-    async with websockets.serve(tratar, "0.0.0.0", porta, max_size=MAX_MSG):
+    async with websockets.serve(tratar, "0.0.0.0", porta, max_size=MAX_MSG,
+                                process_request=processar_http):
         await asyncio.Future()
 
 if __name__ == "__main__":
