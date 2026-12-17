@@ -22,7 +22,9 @@ from websockets.http11 import Response
 # Upgrade WebSocket continua caindo no handler de salas (tratar).
 PASTA_WEB = Path(__file__).resolve().parent / "web"
 TIPOS_EXTRA = {".wasm": "application/wasm", ".pck": "application/octet-stream",
-               ".js": "text/javascript", ".html": "text/html; charset=utf-8"}
+               ".js": "text/javascript", ".html": "text/html; charset=utf-8",
+               ".webmanifest": "application/manifest+json",
+               ".json": "application/json"}
 
 def _resposta_http(status, corpo, tipo="text/plain; charset=utf-8", gzip_enc=False):
     if isinstance(corpo, str):
