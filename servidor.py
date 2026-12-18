@@ -821,6 +821,8 @@ async def tratar(ws):
                         _remover_presenca(ws, estado)
                     uid = identidade["uid"]
                     estado["provedor"] = identidade["provedor"]
+                    estado["foto_google"] = identidade.get(
+                        "foto_google", "")
                 if dados.get("nome"):
                     perfil = perfil_de(dados)
                     estado["nome"] = perfil["nome"]
@@ -847,6 +849,11 @@ async def tratar(ws):
                     # carteira zerada + pack padrao, se faltarem
                     asyncio.create_task(
                         asyncio.to_thread(garantir_conta, uid))
+                    if estado.get("foto_google"):
+                        asyncio.create_task(asyncio.to_thread(
+                            _sincronizar_foto_google_uid, uid,
+                            estado.get("provedor", ""),
+                            estado.get("foto_google", "")))
                     await enviar(ws, {"tipo": "autenticado", "ok": True,
                         "banido": False, "mensagem": ""})
                     # Resumo (pedidos/correio) assincrono, DEPOIS do
@@ -915,6 +922,8 @@ async def tratar(ws):
                 else:
                     uid = identidade["uid"]
                     estado["provedor"] = identidade["provedor"]
+                    estado["foto_google"] = identidade.get(
+                        "foto_google", "")
                     gratis_local = dados.get("gratis")
                     xp_local = dados.get("xp")
                     if type(gratis_local) is not int \
@@ -961,6 +970,8 @@ async def tratar(ws):
                 if identidade:
                     uid = identidade["uid"]
                     estado["provedor"] = identidade["provedor"]
+                    estado["foto_google"] = identidade.get(
+                        "foto_google", "")
                 perfil = perfil_de(dados)
                 ban = await asyncio.to_thread(verificar_banimento, uid) \
                     if identidade else None
@@ -1020,6 +1031,8 @@ async def tratar(ws):
                     if identidade:
                         uid = identidade["uid"]
                         estado["provedor"] = identidade["provedor"]
+                        estado["foto_google"] = identidade.get(
+                            "foto_google", "")
                 provedor = estado.get("provedor", "") if uid else ""
                 ban = await asyncio.to_thread(verificar_banimento, uid) \
                     if uid else None
@@ -1252,6 +1265,23 @@ SKINS_VENDA = {
                   "raridade": "dourado", "pack": "natal",
                   "preco_gratis": 500, "preco_paga": 50,
                   "ativo": True, "ordem": 2, "destaque": True},
+    # Pack Natal completo (evento anual, dourado, mesmo preco).
+    "natal_torre": {"nome": "Torre de Natal", "peca": "torre",
+                    "raridade": "dourado", "pack": "natal",
+                    "preco_gratis": 500, "preco_paga": 50,
+                    "ativo": True, "ordem": 3, "destaque": True},
+    "natal_bispo": {"nome": "Bispo de Natal", "peca": "bispo",
+                    "raridade": "dourado", "pack": "natal",
+                    "preco_gratis": 500, "preco_paga": 50,
+                    "ativo": True, "ordem": 4, "destaque": True},
+    "natal_cavalo": {"nome": "Cavalo de Natal", "peca": "cavalo",
+                     "raridade": "dourado", "pack": "natal",
+                     "preco_gratis": 500, "preco_paga": 50,
+                     "ativo": True, "ordem": 5, "destaque": True},
+    "natal_peao": {"nome": "Peão de Natal", "peca": "peao",
+                   "raridade": "dourado", "pack": "natal",
+                   "preco_gratis": 500, "preco_paga": 50,
+                   "ativo": True, "ordem": 6, "destaque": True},
 }
 SKIN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 ARQUIVO_CATALOGO_LOJA = Path(__file__).resolve().parent / "catalogo-loja.json"
@@ -1520,8 +1550,27 @@ def claims_validos(claims, agora, projeto=PROJETO_FIREBASE):
             and int(claims.get("exp", 0)) > agora
             and int(claims.get("iat", 0)) <= agora + 300)
 
+def _url_foto_google_valida(url):
+    """Foto Google so de host googleusercontent via HTTPS. A URL
+    aceita pelo servidor vem da claim assinada `picture` do ID
+    token (nunca de campo livre do cliente); esta checagem e a
+    segunda trava contra URL estranha gravada/exibida."""
+    if not isinstance(url, str) or not url or len(url) > 600:
+        return False
+    try:
+        partes = urlsplit(url)
+    except ValueError:
+        return False
+    host = (partes.hostname or "").lower()
+    return (partes.scheme == "https"
+            and (host == "googleusercontent.com"
+                 or host.endswith(".googleusercontent.com"))
+            and not partes.username and not partes.password
+            and partes.port in (None, 443))
+
 def validar_identidade(token):
-    """{"uid", "provedor"} se o ID token Firebase for autentico e
+    """{"uid", "provedor", "foto_google"} se o ID token Firebase
+    for autentico e
     vigente, senao None. provedor = claim firebase.sign_in_provider
     ("google.com" conta Google, "anonymous" convidado) — e ele que
     barra convidado da ranqueada, nao palavra do cliente. Nao
@@ -1544,7 +1593,12 @@ def validar_identidade(token):
                      padding.PKCS1v15(), hashes.SHA256())
         provedor = str((claims.get("firebase") or {}).get(
             "sign_in_provider", ""))
-        return {"uid": claims["sub"], "provedor": provedor}
+        foto = claims.get("picture") or ""
+        if provedor != "google.com" \
+                or not _url_foto_google_valida(foto):
+            foto = ""
+        return {"uid": claims["sub"], "provedor": provedor,
+                "foto_google": foto}
     except Exception:
         return None
 
@@ -1587,6 +1641,7 @@ CACHE_BAN_TTL = 25.0
 CACHE_NICK_TTL = 300.0
 CACHE_PERFIL_REG_TTL = 180.0
 CACHE_PERFIL_PUB_TTL = 60.0
+CACHE_FOTO_TTL = 60.0
 CACHE_AMIGOS_TTL = 30.0
 CACHE_CORREIO_TTL = 30.0
 CACHE_HEARTBEAT_TTL = 600.0
@@ -1595,7 +1650,8 @@ _cache_lock = threading.Lock()
 _cache_ban = {}            # uid -> (expira, doc|None)
 _cache_nick = {}           # nick minusculo -> (expira, (uid,nome,genero))
 _cache_perfil_reg = {}     # uid -> (expira, campos de perfis/{uid})
-_cache_perfil_pub = {}     # uid -> (expira, {xp,pontos,skins})
+_cache_perfil_pub = {}     # uid -> (expira, {xp,pontos,skins,foto})
+_cache_foto = {}           # uid -> (expira, doc fotos_perfil|{})
 _cache_amigos = {}         # uid -> (expira, (amigos, pedidos) crus)
 _cache_correio = {}        # uid -> (expira, (itens, nao_lidos))
 _cache_heartbeat = {}      # uid -> {dia,tempo,em,em_partida,exp}
@@ -1646,6 +1702,9 @@ def _invalidar_caches(writes):
             _cache_apagar(_cache_nick, chave)
         elif colecao == "perfis":
             _cache_apagar(_cache_perfil_reg, chave)
+        elif colecao == "fotos_perfil":
+            _cache_apagar(_cache_foto, chave)
+            _cache_apagar(_cache_perfil_pub, chave)
         elif colecao in ("carteiras", "ranqueada", "inventarios"):
             _cache_apagar(_cache_perfil_pub, chave)
             if "delete" in w:
@@ -2585,6 +2644,189 @@ _piedade_processadas = set()     # (uid, partida_id) ja contados
 _bot_ranqueada_dia_memoria = {}  # (dia, uid) -> creditadas hoje
 _bot_ranqueada_processadas = set()
 
+
+# --- Foto de perfil (server-authoritative) ---
+# fotos_perfil/{uid} e SERVER-ONLY (catch-all fechado das regras):
+# {foto_google, foto_tipo, foto_skin_id, foto_custom_id,
+# atualizado_em}. foto_google so entra da claim assinada `picture`
+# de token google.com; skin so equipa se o documento dela existe no
+# inventario (padrao e de fabrica); custom e o espaco futuro da
+# categoria Outros (eventos/premios/venda), ainda sem concessao.
+# Padrao de exibicao: sem escolha gravada, conta Google mostra a
+# foto do Google; convidado/sem foto mostra o comandante (cliente).
+def _foto_padrao():
+    return {"tipo": "padrao", "skin_id": "", "url": "",
+            "custom_id": ""}
+
+def _foto_publica(doc, skin_possui=None):
+    """Foto resolvida pra exibicao a partir do documento gravado.
+    skin_possui=False (skin removida) cai pra Google/padrao."""
+    doc = doc or {}
+    tipo = str(doc.get("foto_tipo") or "")
+    url = str(doc.get("foto_google") or "")
+    if not _url_foto_google_valida(url):
+        url = ""
+    skin_id = str(doc.get("foto_skin_id") or "")
+    custom_id = str(doc.get("foto_custom_id") or "")
+    if tipo == "skin" and SKIN_ID_RE.match(skin_id) \
+            and skin_possui is not False:
+        return {"tipo": "skin", "skin_id": skin_id, "url": "",
+                "custom_id": ""}
+    if tipo == "custom" and SKIN_ID_RE.match(custom_id):
+        return {"tipo": "custom", "skin_id": "", "url": "",
+                "custom_id": custom_id}
+    if tipo == "padrao":
+        return _foto_padrao()  # escolha explicita vence o padrao Google
+    if url:
+        return {"tipo": "google", "skin_id": "", "url": url,
+                "custom_id": ""}
+    return _foto_padrao()
+
+def _docs_foto_lote(sa, uids):
+    """{uid: doc fotos_perfil ou {}} com cache + um batchGet."""
+    saida, faltam = {}, []
+    for outro_uid in dict.fromkeys(u for u in uids if u):
+        doc = _cache_pegar(_cache_foto, outro_uid)
+        if doc is _CACHE_MISS:
+            faltam.append(outro_uid)
+        else:
+            saida[outro_uid] = doc or {}
+    if faltam:
+        docs = _ler_varios(
+            sa, [f"fotos_perfil/{u}" for u in faltam])
+        for outro_uid in faltam:
+            doc = docs.get(f"fotos_perfil/{outro_uid}") or {}
+            _cache_guardar(_cache_foto, outro_uid, doc,
+                           CACHE_FOTO_TTL)
+            saida[outro_uid] = doc
+    return saida
+
+def _resolver_fotos_lote(sa, uids):
+    """{uid: foto_publica}; skin equipada e conferida no
+    inventario em lote (skin removida pelo dev nao continua foto)."""
+    docs = _docs_foto_lote(sa, uids)
+    conferir = {}
+    for outro_uid, doc in docs.items():
+        skin_id = str((doc or {}).get("foto_skin_id") or "")
+        if str((doc or {}).get("foto_tipo") or "") == "skin" \
+                and skin_id not in {f"padrao_{p}" for p in PECAS} \
+                and SKIN_ID_RE.match(skin_id):
+            conferir[outro_uid] = skin_id
+    possui = {}
+    if conferir:
+        caminhos = [f"inventarios/{u}/skins/{sid}"
+                    for u, sid in conferir.items()]
+        lidos = _ler_varios(sa, caminhos)
+        for outro_uid, skin_id in conferir.items():
+            doc_skin = lidos.get(
+                f"inventarios/{outro_uid}/skins/{skin_id}")
+            possui[outro_uid] = bool(
+                doc_skin and doc_skin.get("skin_id") == skin_id)
+    return {u: _foto_publica(doc, possui.get(u))
+            for u, doc in docs.items()}
+
+def _foto_do_uid(sa, uid):
+    if not uid or sa is None:
+        return _foto_padrao()
+    try:
+        return _resolver_fotos_lote(sa, [uid]).get(
+            uid, _foto_padrao())
+    except Exception as e:
+        print("foto do uid falhou:", type(e).__name__, e)
+        return _foto_padrao()
+
+def _write_foto(uid, doc, agora):
+    campos = _campos({
+        "foto_google": str(doc.get("foto_google") or ""),
+        "foto_tipo": str(doc.get("foto_tipo") or "padrao"),
+        "foto_skin_id": str(doc.get("foto_skin_id") or ""),
+        "foto_custom_id": str(doc.get("foto_custom_id") or "")})
+    campos["atualizado_em"] = {"timestampValue": _carimbo(agora)}
+    return {"update": {"name": _nome_doc(f"fotos_perfil/{uid}"),
+                       "fields": campos}}
+
+def _sincronizar_foto_google(sa, uid, provedor, foto_google):
+    """Grava/atualiza a foto Google da claim assinada preservando a
+    escolha (skin/custom/padrao). Sem escolha ainda, vira o padrao
+    Google — inclusive conta existente no proximo login."""
+    if provedor != "google.com" \
+            or not _url_foto_google_valida(foto_google):
+        return _docs_foto_lote(sa, [uid]).get(uid, {})
+    agora = time.time()
+    def funcao(ler, listar, ler_bruto):
+        atual = ler(f"fotos_perfil/{uid}") or {}
+        if atual.get("foto_google") == foto_google and atual:
+            return atual, []
+        novo = dict(atual)
+        novo["foto_google"] = foto_google
+        if not novo.get("foto_tipo"):
+            novo["foto_tipo"] = "google"
+        return novo, [_write_foto(uid, novo, agora)]
+    doc = _executar_transacao(
+        sa, funcao, prefetch=[f"fotos_perfil/{uid}"])
+    _cache_guardar(_cache_foto, uid, doc or {}, CACHE_FOTO_TTL)
+    return doc or {}
+
+def _sincronizar_foto_google_uid(uid, provedor, foto_google):
+    sa = _service_account()
+    if sa is None or not uid:
+        return
+    try:
+        _sincronizar_foto_google(sa, uid, provedor, foto_google)
+    except Exception as e:
+        print("sincronizar foto google falhou:",
+              type(e).__name__, e)
+
+def _equipar_foto(sa, uid, reserva, dados):
+    """Acao foto_equipar: cliente pede, servidor valida e grava.
+    Google exige claim google.com vigente; skin exige posse no
+    inventario; custom ainda nao tem concessao (Outros futuro)."""
+    tipo = str((dados or {}).get("tipo") or "")
+    skin_id = str((dados or {}).get("skin_id") or "")
+    if tipo not in ("google", "skin", "padrao"):
+        return _sis(False, "foto_invalida",
+                    "Essa foto ainda não está disponível.")
+    if tipo == "skin" and not SKIN_ID_RE.match(skin_id):
+        return _sis(False, "foto_invalida", "Skin inválida.")
+    if tipo == "google" and (
+            reserva.get("provedor") != "google.com"
+            or not _url_foto_google_valida(
+                reserva.get("foto_google"))):
+        return _sis(False, "foto_google_indisponivel",
+                    "Vincule sua conta ao Google pra usar a foto "
+                    "do Google.")
+    agora = time.time()
+    prefetch = [f"fotos_perfil/{uid}"]
+    if tipo == "skin" and skin_id not in {
+            f"padrao_{p}" for p in PECAS}:
+        prefetch.append(f"inventarios/{uid}/skins/{skin_id}")
+    def funcao(ler, listar, ler_bruto):
+        atual = ler(f"fotos_perfil/{uid}") or {}
+        novo = dict(atual)
+        if reserva.get("provedor") == "google.com" and \
+                _url_foto_google_valida(reserva.get("foto_google")):
+            novo["foto_google"] = reserva["foto_google"]
+        if tipo == "skin" and skin_id not in {
+                f"padrao_{p}" for p in PECAS}:
+            doc_skin = ler(f"inventarios/{uid}/skins/{skin_id}")
+            if not doc_skin \
+                    or doc_skin.get("skin_id") != skin_id \
+                    or doc_skin.get("peca") not in PECAS:
+                raise _AbortarTx(_sis(
+                    False, "skin_nao_possui",
+                    "Você ainda não tem essa skin."))
+        novo["foto_tipo"] = tipo
+        novo["foto_skin_id"] = skin_id if tipo == "skin" else ""
+        novo["foto_custom_id"] = ""
+        foto = _foto_publica(novo, True)
+        return _sis(True, dados={
+            "foto": foto,
+            "foto_google_disponivel": bool(
+                _url_foto_google_valida(novo.get("foto_google")))}), \
+            [_write_foto(uid, novo, agora)]
+    resultado = _executar_transacao(sa, funcao, prefetch=prefetch)
+    return resultado
+
 def _perfil_publico_sync(uid, nome, genero, com_skins=True):
     """Perfil que o oponente ve: nome/genero/nivel/patente/skins
     equipadas. Real e bot usam os MESMOS campos (disfarce). Sem
@@ -2598,7 +2840,7 @@ def _perfil_publico_sync(uid, nome, genero, com_skins=True):
               "patente": patente["nome"],
               "patente_rotulo": patente["rotulo"],
               "patente_indice": patente["indice"],
-              "skins_equipadas": {}}
+              "skins_equipadas": {}, "foto": _foto_padrao()}
     if not uid:
         return perfil
     sa = _service_account()
@@ -2628,7 +2870,12 @@ def _perfil_publico_sync(uid, nome, genero, com_skins=True):
                     "xp") or 0),
                 "pontos": int((docs[f"ranqueada/{uid}"] or {}).get(
                     "pontos") or 0),
-                "skins": skins}
+                "skins": skins,
+                "foto": _foto_do_uid(sa, uid)}
+            _cache_guardar(_cache_perfil_pub, uid, dados,
+                           CACHE_PERFIL_PUB_TTL)
+        if not dados.get("foto"):
+            dados["foto"] = _foto_do_uid(sa, uid)
             _cache_guardar(_cache_perfil_pub, uid, dados,
                            CACHE_PERFIL_PUB_TTL)
         perfil["nivel"] = nivel_de_xp(dados["xp"])
@@ -2636,7 +2883,8 @@ def _perfil_publico_sync(uid, nome, genero, com_skins=True):
         perfil.update(patente=patente["nome"],
                       patente_rotulo=patente["rotulo"],
                       patente_indice=patente["indice"],
-                      skins_equipadas=dict(dados.get("skins") or {}))
+                      skins_equipadas=dict(dados.get("skins") or {}),
+                      foto=dados.get("foto") or _foto_padrao())
     except Exception as e:
         print("perfil publico falhou:", type(e).__name__, e)
     return perfil
@@ -2917,14 +3165,15 @@ def _gerar_bot(entrada, modo, nick):
     # as de Natal (as unicas alem do padrao hoje).
     skins = {}
     if indice >= 30:
-        skins = {"dama": "natal_dama", "rei": "natal_rei"}
+        skins = {peca: f"natal_{peca}" for peca in PECAS}
     elif indice >= 21 and _rng.random() < 0.6:
-        peca = _rng.choice(["dama", "rei"])
+        peca = _rng.choice(PECAS)
         skins = {peca: f"natal_{peca}"}
     perfil = {"nome": nick, "genero": genero, "nivel": nivel,
               "patente": patente["nome"],
               "patente_rotulo": patente["rotulo"],
-              "patente_indice": indice, "skins_equipadas": skins}
+              "patente_indice": indice, "skins_equipadas": skins,
+              "foto": _foto_padrao()}
     interno = {"estilo": _rng.choice(_BOT_ESTILOS), "forca": forca,
                "patente_indice": indice, "piedade": piedade,
                "tarefa": None, "indice": None}
@@ -3804,6 +4053,10 @@ MENSAGENS_MOTIVO = {
     "confirmacao_necessaria": "Confirmação necessária.",
     "skin_padrao": "Skin padrão não pode ser removida.",
     "skin_inexistente": "Skin não está no cofre.",
+    "foto_invalida": "Essa foto ainda não está disponível.",
+    "foto_google_indisponivel":
+        "Vincule sua conta ao Google pra usar a foto do Google.",
+    "skin_nao_possui": "Você ainda não tem essa skin.",
 }
 
 def _sis(ok, motivo="", mensagem="", dados=None, carteira=None,
@@ -4879,9 +5132,13 @@ def _xp_pontos_lote(sa, uids):
             pontos = int((docs[f"ranqueada/{outro_uid}"] or {}).get(
                 "pontos") or 0)
             saida[outro_uid] = (xp, pontos)
+            anterior = _cache_pegar(_cache_perfil_pub, outro_uid)
             _cache_guardar(_cache_perfil_pub, outro_uid,
                            {"xp": xp, "pontos": pontos,
-                            "skins": None},
+                            "skins": None,
+                            "foto": (anterior.get("foto")
+                                     if anterior is not _CACHE_MISS
+                                     else None)},
                            CACHE_PERFIL_PUB_TTL)
     return saida
 
@@ -4890,6 +5147,8 @@ def _dados_amigos(sa, uid, listas=None):
     (perfil publico do servidor; presenca/partida em memoria)."""
     amigos_crus, pedidos_crus = listas or _listas_amigos(sa, uid)
     xp_pontos = _xp_pontos_lote(
+        sa, [u for u, _ in amigos_crus + pedidos_crus])
+    fotos = _resolver_fotos_lote(
         sa, [u for u, _ in amigos_crus + pedidos_crus])
     def item(outro_uid, campos, extra):
         xp, pontos = xp_pontos.get(outro_uid, (0, 0))
@@ -4902,7 +5161,8 @@ def _dados_amigos(sa, uid, listas=None):
                  "patente_rotulo": patente["rotulo"],
                  "patente_indice": patente["indice"],
                  "online": _uid_online(outro_uid),
-                 "em_partida": _uid_em_partida(outro_uid)}
+                 "em_partida": _uid_em_partida(outro_uid),
+                 "foto": fotos.get(outro_uid, _foto_padrao())}
         dados.update(extra)
         return dados
     amigos = [item(outro_uid, campos,
@@ -4942,6 +5202,7 @@ def _amigo_pedir(sa, uid, meu_perfil, nome_alvo):
     outro_uid, outro_nome, outro_genero = alvo
     if outro_uid == uid:
         return _sis(False, "auto_pedido")
+    minha_foto = _foto_do_uid(sa, uid)
     agora = time.time()
     def funcao(ler, listar, ler_bruto):
         if ler(f"amizades/{uid}/amigos/{outro_uid}") is not None:
@@ -4956,7 +5217,9 @@ def _amigo_pedir(sa, uid, meu_perfil, nome_alvo):
                     "nome": outro_nome, "aceito_automatico": True},
                     pushes=[("uid", outro_uid, {
                         "tipo": "amigo_aceito",
-                        "de_nome": meu_perfil["nome"]})]), \
+                        "de_nome": meu_perfil["nome"],
+                        "de_genero": meu_perfil["genero"],
+                        "de_foto": minha_foto})]), \
                     _writes_amizade(uid, outro_uid, meu_perfil,
                                     outro_nome, outro_genero, agora)
             raise _AbortarTx(_sis(False, "ja_pedido"))
@@ -4974,7 +5237,9 @@ def _amigo_pedir(sa, uid, meu_perfil, nome_alvo):
                                  "aceito_automatico": False},
                     pushes=[("uid", outro_uid, {
                         "tipo": "amigo_pedido",
-                        "de_nome": meu_perfil["nome"]})]), writes
+                        "de_nome": meu_perfil["nome"],
+                        "de_genero": meu_perfil["genero"],
+                        "de_foto": minha_foto})]), writes
     return _executar_transacao(sa, funcao, prefetch=[
         f"amizades/{uid}/amigos/{outro_uid}",
         f"pedidos/{uid}/itens/{outro_uid}"])
@@ -4985,6 +5250,7 @@ def _amigo_responder(sa, uid, meu_perfil, nome_alvo, aceitar):
         return _sis(False, "nao_encontrado",
                     "Jogador não encontrado com esse nome.")
     outro_uid, outro_nome, outro_genero = alvo
+    minha_foto = _foto_do_uid(sa, uid)
     agora = time.time()
     def funcao(ler, listar, ler_bruto):
         pedido = ler(f"pedidos/{uid}/itens/{outro_uid}")
@@ -4995,7 +5261,9 @@ def _amigo_responder(sa, uid, meu_perfil, nome_alvo, aceitar):
                                      "aceito": True},
                         pushes=[("uid", outro_uid, {
                             "tipo": "amigo_aceito",
-                            "de_nome": meu_perfil["nome"]})]), \
+                            "de_nome": meu_perfil["nome"],
+                            "de_genero": meu_perfil["genero"],
+                            "de_foto": minha_foto})]), \
                 _writes_amizade(uid, outro_uid, meu_perfil,
                                 outro_nome, outro_genero, agora)
         writes = [_write_delete(f"pedidos/{uid}/itens/{outro_uid}"),
@@ -5350,6 +5618,8 @@ ACOES_LEITURA_SISTEMA = ("estado_conta", "eventos", "missoes",
 CONVITE_VALIDADE_SEG = 60
 
 def _estado_conta(sa, uid, reserva):
+    _sincronizar_foto_google(sa, uid, reserva.get("provedor", ""),
+                             reserva.get("foto_google", ""))
     # batchGet perfil+carteira+ranqueada em paralelo com skins.
     docs, skins_lista = _paralelo([
         lambda: _ler_varios(sa, [f"perfis/{uid}",
@@ -5372,7 +5642,11 @@ def _estado_conta(sa, uid, reserva):
     dados = {"uid": uid, "nome": perfil["nome"],
              "genero": perfil["genero"], "provedor": perfil["provedor"],
              "nivel": nivel_de_xp(xp), "xp": xp, "patente": patente,
-             "skins": sorted(skins), "banido": False}
+             "skins": sorted(skins), "banido": False,
+             "foto": _foto_do_uid(sa, uid),
+             "foto_google_disponivel": bool(
+                 _url_foto_google_valida(
+                     reserva.get("foto_google")))}
     return _sis(True, dados=dados,
                 carteira=carteira_publica(carteira))
 
@@ -5383,6 +5657,8 @@ def _preload(sa, uid, reserva):
     progresso/carteira lidos 1x num batchGet, em paralelo com as
     listas de amigos e correio (com cache); perfis dos amigos
     num batchGet so. Cliente abre as 5 telas sem 5 idas."""
+    _sincronizar_foto_google(sa, uid, reserva.get("provedor", ""),
+                             reserva.get("foto_google", ""))
     docs, listas_amigos, (itens, nao_lidos) = _paralelo([
         lambda: _ler_varios(sa, [f"progresso/{uid}",
                                  f"carteiras/{uid}"]),
@@ -5397,6 +5673,9 @@ def _preload(sa, uid, reserva):
         "amigos": _dados_amigos(sa, uid, listas_amigos),
         "correio": {"itens": itens, "nao_lidos": nao_lidos},
         "gacha": _dados_gacha_info(),
+        "foto": _foto_do_uid(sa, uid),
+        "foto_google_disponivel": bool(
+            _url_foto_google_valida(reserva.get("foto_google"))),
     }
     return _sis(True, dados=dados,
                 carteira=carteira_publica(carteira))
@@ -5453,6 +5732,8 @@ def _executar_sistema_sync(uid, reserva, acao, dados):
                                 str(dados.get("giro_id", "")))
         if acao == "amigos":
             return _sis(True, dados=_dados_amigos(sa, uid))
+        if acao == "foto_equipar":
+            return _equipar_foto(sa, uid, reserva, dados)
         if acao in ("amigo_pedir", "amigo_responder", "amigo_remover",
                     "amigo_cancelar_pedido"):
             perfil = _perfil_registrado(sa, uid, reserva)
@@ -5559,6 +5840,7 @@ async def _tratar_sistema(ws, estado, dados):
         uid = identidade["uid"]
         estado["uid"] = uid
         estado["provedor"] = identidade["provedor"]
+        estado["foto_google"] = identidade.get("foto_google", "")
     if not uid:
         if acao == "gacha_info":
             await _responder_sistema(
@@ -5576,7 +5858,8 @@ async def _tratar_sistema(ws, estado, dados):
         else {}
     reserva = {"nome": estado.get("nome", ""),
                "genero": estado.get("genero", "M"),
-               "provedor": estado.get("provedor", "")}
+               "provedor": estado.get("provedor", ""),
+               "foto_google": estado.get("foto_google", "")}
     async def executar():
         if acao in ACOES_CONVITE:
             motivo = await asyncio.to_thread(_checar_acesso, uid)
@@ -5649,7 +5932,7 @@ async def _executar_convite(ws, estado, uid, acao, dados):
                 sa, uid, {"nome": estado.get("nome", ""),
                           "genero": estado.get("genero", "M")})
             return outro_uid, outro_nome, outro_genero, \
-                amizade is not None, perfil
+                amizade is not None, perfil, _foto_do_uid(sa, uid)
         try:
             prep = await asyncio.to_thread(preparar)
         except Exception as e:
@@ -5658,7 +5941,8 @@ async def _executar_convite(ws, estado, uid, acao, dados):
         if prep is None:
             return _sis(False, "nao_encontrado",
                         "Jogador não encontrado com esse nome.")
-        outro_uid, outro_nome, outro_genero, eh_amigo, perfil = prep
+        outro_uid, outro_nome, outro_genero, eh_amigo, perfil, \
+            minha_foto = prep
         if outro_uid == uid:
             return _sis(False, "auto_pedido",
                         "Não dá pra convidar você mesmo.")
@@ -5690,6 +5974,7 @@ async def _executar_convite(ws, estado, uid, acao, dados):
         convites[convite_id] = {
             "de_uid": uid, "para_uid": outro_uid,
             "de_nome": perfil["nome"], "de_genero": perfil["genero"],
+            "de_foto": minha_foto,
             "para_nome": outro_nome, "para_genero": outro_genero,
             "expira_em": expira_em, "criado_em": int(agora)}
         asyncio.create_task(_expirar_convite(convite_id))
@@ -5700,6 +5985,8 @@ async def _executar_convite(ws, estado, uid, acao, dados):
                         "tipo": "amigo_convite",
                         "convite_id": convite_id,
                         "de_nome": perfil["nome"],
+                        "de_genero": perfil["genero"],
+                        "de_foto": minha_foto,
                         "expira_em": expira_em})])
     convite_id = str(dados.get("convite_id", ""))[:64]
     convite = convites.get(convite_id)
@@ -6165,7 +6452,8 @@ def _dev_deletar(sa, dados):
     agora = time.time()
     caminhos = [f"nomes/{nome.lower()}", f"perfis/{uid}",
                 f"carteiras/{uid}", f"ranqueada/{uid}",
-                f"progresso/{uid}", f"banimentos/{uid}"]
+                f"progresso/{uid}", f"banimentos/{uid}",
+                f"fotos_perfil/{uid}"]
     (skins_lista, amigos_lista, pedidos_lista, correio_lista,
      estado_lista) = _paralelo([
         lambda: _listar_docs(sa, f"inventarios/{uid}/skins"),
