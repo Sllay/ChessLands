@@ -112,7 +112,7 @@ body {
 
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":8521184,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":8553668,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
@@ -227,22 +227,52 @@ if ('serviceWorker' in navigator) {
 (function(){
 var SDK='https://www.gstatic.com/firebasejs/10.14.1/';
 var app=null,auth=null,db=null,carregando=null;
-function carregarScript(src){return new Promise(function(res,rej){
-  var el=document.createElement('script');el.src=src;
-  el.onload=res;el.onerror=function(){rej(new Error('sdk'));};
+var sdkOk={app:false,auth:false,firestore:false};
+var fila=Promise.resolve(); // chamadas serializadas (ver chamar)
+function carregarScript(nome,chave){return new Promise(function(res,rej){
+  if(sdkOk[chave])return res();
+  var el=document.createElement('script');el.src=SDK+nome;
+  el.onload=function(){sdkOk[chave]=true;res();};
+  el.onerror=function(){rej({code:'sdk_indisponivel'});};
   document.head.appendChild(el);});}
 function iniciar(cfg){
-  if(app)return Promise.resolve();
+  if(app&&auth&&db)return Promise.resolve();
   if(carregando)return carregando;
-  carregando=carregarScript(SDK+'firebase-app-compat.js')
-    .then(function(){return carregarScript(SDK+'firebase-auth-compat.js');})
-    .then(function(){return carregarScript(SDK+'firebase-firestore-compat.js');})
+  carregando=carregarScript('firebase-app-compat.js','app')
+    .then(function(){return carregarScript('firebase-auth-compat.js','auth');})
+    .then(function(){return carregarScript('firebase-firestore-compat.js','firestore');})
     .then(function(){
-      app=firebase.initializeApp(cfg);
+      app=(firebase.apps&&firebase.apps.length)
+        ?firebase.app():firebase.initializeApp(cfg);
       auth=firebase.auth();db=firebase.firestore();
-      return auth.setPersistence(firebase.auth.Auth.Persistence.LOCAL);
+      // Sem IndexedDB (aba privada etc.) a persistencia pode
+      // rejeitar: isso nao pode matar o login desta sessao.
+      return auth.setPersistence(firebase.auth.Auth.Persistence.LOCAL)
+        .catch(function(){});
+    })
+    .catch(function(e){
+      // Falha NAO fica cacheada: a proxima chamada tenta carregar
+      // de novo (antes, um erro de rede no SDK fazia toda chamada
+      // falhar com a mensagem generica pra sempre na pagina).
+      carregando=null;app=null;auth=null;db=null;
+      throw e;
     });
   return carregando;
+}
+function espera(ms){return new Promise(function(r){setTimeout(r,ms);});}
+function transitorio(e){
+  return !!e&&['unavailable','deadline-exceeded',
+    'auth/network-request-failed','auth/internal-error']
+    .indexOf(e.code)>=0;
+}
+// Uma nova tentativa em erro transitorio (rede/indisponivel):
+// registrar e idempotente (mesmo uid+nome) e o convidado confere
+// o currentUser antes de criar outro anonimo.
+function tentar(fn){
+  return fn().catch(function(e){
+    if(!transitorio(e))throw e;
+    return espera(800).then(fn);
+  });
 }
 function perfilDe(uid){
   return db.collection('perfis').doc(uid).get().then(function(doc){
@@ -251,15 +281,59 @@ function perfilDe(uid){
     return {nome:d.nome_exibicao||'',genero:d.genero||'M'};
   });
 }
+function sincronizarProvedor(user){
+  // Conta ja vinculada no Auth mas perfil ainda 'convidado' (update
+  // falhou no vincular, ou link por redirect): corrige o provedor
+  // em perfis/{uid}. As regras so aceitam convidado->google com
+  // token google.com e nome/genero imutaveis. Falha aqui NAO
+  // desfaz link nenhum: devolve perfil_atualizado=false e a
+  // proxima sessao tenta de novo.
+  var ref=db.collection('perfis').doc(user.uid);
+  return ref.get().then(function(doc){
+    if(!doc.exists)return {perfil:null,perfil_atualizado:false};
+    var d=doc.data();
+    var perfil={nome:d.nome_exibicao||'',genero:d.genero||'M'};
+    if(d.provedor==='google')
+      return {perfil:perfil,perfil_atualizado:true};
+    return ref.update({provedor:'google'}).then(function(){
+      return {perfil:perfil,perfil_atualizado:true};
+    }).catch(function(){
+      return {perfil:perfil,perfil_atualizado:false};
+    });
+  });
+}
 function resultadoLogin(user){
-  return perfilDe(user.uid).then(function(perfil){
+  if(user.isAnonymous){
+    return perfilDe(user.uid).then(function(perfil){
+      return {estado:'ok',logado:true,uid:user.uid,
+        provedor:'convidado',perfil:perfil};
+    });
+  }
+  return sincronizarProvedor(user).then(function(r){
     return {estado:'ok',logado:true,uid:user.uid,
-      provedor:user.isAnonymous?'convidado':'google',perfil:perfil};
+      provedor:'google',perfil:r.perfil};
   });
 }
 function usuarioAtual(){
-  return new Promise(function(res){
-    var parar=auth.onAuthStateChanged(function(u){parar();res(u);});
+  // Espera a sessao salva restaurar: currentUser comeca null e so
+  // volta depois. Quem lia currentUser direto (convidado, carteira,
+  // verificar, registrar) falhava sem_login/permissao ou criava um
+  // anonimo novo orfanando o nome/perfil da sessao anterior.
+  return new Promise(function(res,rej){
+    var feito=false;
+    var parar=auth.onAuthStateChanged(function(u){
+      if(feito)return;feito=true;parar();res(u);});
+    setTimeout(function(){
+      if(feito)return;feito=true;
+      try{parar();}catch(e){}
+      rej({code:'auth_timeout'});
+    },15000);
+  });
+}
+function exigirUsuario(){
+  return usuarioAtual().then(function(u){
+    if(!u)throw {code:'sem_login'};
+    return u;
   });
 }
 var metodos={
@@ -274,8 +348,11 @@ var metodos={
   },
   google:function(){
     var provedor=new firebase.auth.GoogleAuthProvider();
-    return auth.signInWithPopup(provedor).then(function(r){
-      return resultadoLogin(r.user);
+    return usuarioAtual().then(function(u){
+      if(u&&!u.isAnonymous)return resultadoLogin(u);
+      return auth.signInWithPopup(provedor).then(function(r){
+        return resultadoLogin(r.user);
+      });
     }).catch(function(e){
       if(e&&(e.code==='auth/popup-blocked'||e.code==='auth/operation-not-supported-in-this-environment')){
         return auth.signInWithRedirect(provedor).then(function(){
@@ -286,47 +363,137 @@ var metodos={
     });
   },
   convidado:function(){
-    if(auth.currentUser)return resultadoLogin(auth.currentUser);
-    return auth.signInAnonymously().then(function(r){
-      return resultadoLogin(r.user);
+    // Espera a sessao restaurar: reusar o anonimo existente em vez
+    // de criar outro (que orfanaria nome/perfil ja reservados).
+    return usuarioAtual().then(function(u){
+      if(u)return resultadoLogin(u);
+      return tentar(function(){
+        if(auth.currentUser)return resultadoLogin(auth.currentUser);
+        return auth.signInAnonymously().then(function(r){
+          return resultadoLogin(r.user);
+        });
+      });
+    });
+  },
+  // Deslogar: signOut de verdade (espera a sessao restaurar antes,
+  // pra nao deslogar "ninguem" e a sessao voltar). Sem sessao =
+  // ok igual (ja_estava_fora). O conta.gd so apaga o local depois
+  // deste ok; erro = continua logado, nada apagado.
+  deslogar:function(){
+    return usuarioAtual().then(function(user){
+      if(!user)return {estado:'ok',deslogado:true,ja_estava_fora:true};
+      return auth.signOut().then(function(){
+        return {estado:'ok',deslogado:true,ja_estava_fora:false};
+      });
+    }).catch(function(e){
+      throw {code:(e&&e.code)||'rede',
+        mensagem:'Não consegui encerrar a sessão agora. Você '
+          +'continua logado — tenta de novo em uns segundos.'};
+    });
+  },
+  // Vincular convidado->Google: linkWithPopup no usuario anonimo
+  // atual = MESMO uid (nome/genero/carteira/skins/progresso ficam).
+  // Sem redirect de proposito: voltar do redirect recarrega o jogo
+  // e o conta.cfg local seguiria 'convidado'; popup bloqueado vira
+  // mensagem clara e continua convidado. Google que ja tem conta
+  // no jogo = auth/credential-already-in-use, nada muda.
+  vincular_google:function(){
+    function jaVinculado(user){
+      return sincronizarProvedor(user).then(function(r){
+        return {estado:'ok',vinculado:true,ja_vinculado:true,
+          uid:user.uid,provedor:'google',perfil:r.perfil,
+          perfil_atualizado:r.perfil_atualizado};
+      });
+    }
+    return usuarioAtual().then(function(user){
+      if(!user)throw {code:'sem_login',
+        mensagem:'Não achei sua sessão de convidado neste '
+          +'navegador. Você continua como convidado, sem perder nada.'};
+      if(!user.isAnonymous)return jaVinculado(user);
+      var provedor=new firebase.auth.GoogleAuthProvider();
+      return user.linkWithPopup(provedor).then(function(r){
+        var u=(r&&r.user)||user;
+        // Token forcado: claim sign_in_provider vira google.com,
+        // que e o que as regras exigem pra virar o provedor do perfil.
+        return u.getIdToken(true).catch(function(){return null;})
+          .then(function(){return sincronizarProvedor(u);})
+          .then(function(s){
+            return {estado:'ok',vinculado:true,ja_vinculado:false,
+              uid:u.uid,provedor:'google',perfil:s.perfil,
+              perfil_atualizado:s.perfil_atualizado};
+          });
+      }).catch(function(e){
+        var codigo=(e&&e.code)||'rede';
+        if(codigo==='auth/provider-already-linked')
+          return jaVinculado(user);
+        var mensagem='Não consegui vincular com o Google agora. '
+          +'Você continua como convidado, sem perder nada.';
+        if(codigo==='auth/credential-already-in-use'
+            ||codigo==='auth/email-already-in-use'
+            ||codigo==='auth/account-exists-with-different-credential')
+          mensagem='Essa conta Google já tem uma conta no '
+            +'ChessLands. Você continua como convidado, sem perder '
+            +'nada. Pra usar a outra conta, desloga e entra com '
+            +'esse Google.';
+        else if(codigo==='auth/popup-closed-by-user'
+            ||codigo==='auth/cancelled-popup-request')
+          mensagem='Vinculação cancelada. Você continua como '
+            +'convidado, sem perder nada.';
+        else if(codigo==='auth/popup-blocked'
+            ||codigo==='auth/operation-not-supported-in-this-environment')
+          mensagem='O navegador bloqueou a janela do Google. '
+            +'Libera popups pra este site e tenta de novo — você '
+            +'continua como convidado, sem perder nada.';
+        else if(codigo==='auth/network-request-failed')
+          mensagem='Sem internet pra vincular com o Google. Você '
+            +'continua como convidado, sem perder nada.';
+        else if(codigo==='auth/requires-recent-login')
+          mensagem='Por segurança, desloga e entra de novo como '
+            +'convidado antes de vincular o Google. Nada foi perdido.';
+        throw {code:codigo,mensagem:mensagem};
+      });
     });
   },
   verificar_nome:function(nomeMinusculo){
-    return db.collection('nomes').doc(nomeMinusculo).get().then(function(doc){
-      var meu=auth.currentUser&&doc.exists&&doc.data().uid===auth.currentUser.uid;
-      return {estado:'ok',existe:doc.exists&&!meu};
+    return exigirUsuario().then(function(user){
+      return db.collection('nomes').doc(nomeMinusculo).get()
+        .then(function(doc){
+          var meu=doc.exists&&doc.data().uid===user.uid;
+          return {estado:'ok',existe:doc.exists&&!meu};
+        });
     });
   },
   registrar:function(nome,genero){
-    var user=auth.currentUser;
-    if(!user)return Promise.reject({code:'sem_login'});
-    var minusculo=nome.toLowerCase();
-    var refNome=db.collection('nomes').doc(minusculo);
-    var refPerfil=db.collection('perfis').doc(user.uid);
-    var provedor=user.isAnonymous?'convidado':'google';
-    return db.runTransaction(function(tx){
-      return tx.get(refNome).then(function(doc){
-        if(doc.exists&&doc.data().uid!==user.uid){
-          var erro=new Error('nome_existe');erro.code='nome_existe';throw erro;
-        }
-        if(!doc.exists){
-          tx.set(refNome,{uid:user.uid,nome_exibicao:nome,
-            nome_minusculo:minusculo,genero:genero,
-            criado_em:firebase.firestore.FieldValue.serverTimestamp()});
-        }
-        tx.set(refPerfil,{nome_exibicao:nome,nome_minusculo:minusculo,
-          genero:genero,provedor:provedor});
+    return exigirUsuario().then(function(user){
+      var minusculo=nome.toLowerCase();
+      var refNome=db.collection('nomes').doc(minusculo);
+      var refPerfil=db.collection('perfis').doc(user.uid);
+      var provedor=user.isAnonymous?'convidado':'google';
+      return tentar(function(){
+        return db.runTransaction(function(tx){
+          return tx.get(refNome).then(function(doc){
+            if(doc.exists&&doc.data().uid!==user.uid){
+              var erro=new Error('nome_existe');erro.code='nome_existe';throw erro;
+            }
+            if(!doc.exists){
+              tx.set(refNome,{uid:user.uid,nome_exibicao:nome,
+                nome_minusculo:minusculo,genero:genero,
+                criado_em:firebase.firestore.FieldValue.serverTimestamp()});
+            }
+            tx.set(refPerfil,{nome_exibicao:nome,nome_minusculo:minusculo,
+              genero:genero,provedor:provedor});
+          });
+        });
+      }).then(function(){
+        return {estado:'ok',uid:user.uid,provedor:provedor,
+          perfil:{nome:nome,genero:genero}};
       });
-    }).then(function(){
-      return {estado:'ok',uid:user.uid,provedor:provedor,
-        perfil:{nome:nome,genero:genero}};
     });
   },
   // Economia: leitura da propria carteira/inventario (regras so
   // deixam o dono ler; saldo/XP/skin quem escreve e o servidor).
   carteira:function(){
-    var user=auth.currentUser;
-    if(!user)return Promise.reject({code:'sem_login'});
+    return exigirUsuario().then(function(user){
     var refCarteira=db.collection('carteiras').doc(user.uid);
     var refSkins=db.collection('inventarios').doc(user.uid).collection('skins');
     return Promise.all([refCarteira.get(),refSkins.get()]).then(function(rs){
@@ -361,13 +528,13 @@ var metodos={
           inventario:inventario};
       });
     });
+    });
   },
   // Equipar: vira equipada=true na skin alvo (inclusive padrao_*,
   // que mora no inventario) e false nas outras da mesma peca.
   // As regras so aceitam virar esse campo em skin ja possuida.
   equipar:function(skinId,desequipar){
-    var user=auth.currentUser;
-    if(!user)return Promise.reject({code:'sem_login'});
+    return exigirUsuario().then(function(user){
     var base=db.collection('inventarios').doc(user.uid).collection('skins');
     return db.runTransaction(function(tx){
       var refs=(desequipar||[]).map(function(id){return base.doc(id);});
@@ -380,13 +547,14 @@ var metodos={
           });
         });
     }).then(function(){return {estado:'ok'};});
+    });
   },
   // ID token pro servidor validar e creditar recompensa.
   token:function(){
-    var user=auth.currentUser;
-    if(!user)return Promise.reject({code:'sem_login'});
-    return user.getIdToken().then(function(t){
-      return {estado:'ok',token:t};});
+    return exigirUsuario().then(function(user){
+      return user.getIdToken().then(function(t){
+        return {estado:'ok',token:t};});
+    });
   },
   // Ranqueada: SO leitura (ponto/patente quem escreve e o servidor;
   // regras: qualquer logado le ranqueada/{uid} pro leaderboard).
@@ -431,23 +599,77 @@ var metodos={
     });
   }
 };
+function mensagemErro(codigo){
+  // Mensagens honestas e distintas por causa: nome ocupado, sem
+  // rede, servico indisponivel e recusa nao sao a mesma coisa —
+  // antes quase tudo virava o generico "nao consegui falar com o
+  // servico de contas" e ninguem sabia o que tinha acontecido.
+  switch(codigo){
+    case 'nome_existe':
+      return 'Esse nome ja existe. Escolhe outro.';
+    case 'sdk_indisponivel':
+      return 'Nao consegui carregar o servico de contas. '
+        +'Confere a internet e tenta de novo.';
+    case 'auth/network-request-failed':
+    case 'unavailable':
+    case 'deadline-exceeded':
+      return 'Sem internet pra falar com o servico de contas. '
+        +'Confere a conexao e tenta de novo.';
+    case 'permission-denied':
+      return 'O servico de contas recusou por permissao. '
+        +'Tenta de novo em instantes.';
+    case 'auth/operation-not-allowed':
+    case 'auth/admin-restricted-operation':
+      return 'Esse tipo de conta nao esta liberado no servico '
+        +'de contas agora.';
+    case 'auth/unauthorized-domain':
+      return 'Este endereco nao esta autorizado no servico de contas.';
+    case 'auth/too-many-requests':
+    case 'auth/quota-exceeded':
+    case 'resource-exhausted':
+      return 'Muitas tentativas agora. Espera um pouco e tenta de novo.';
+    case 'sem_login':
+      return 'Sua sessao nao esta ativa. Entra de novo pra continuar.';
+    case 'auth_timeout':
+      return 'O servico de contas demorou demais pra responder. '
+        +'Tenta de novo.';
+    case 'auth/popup-closed-by-user':
+    case 'auth/cancelled-popup-request':
+      return 'Login cancelado.';
+    case 'auth/popup-blocked':
+    case 'auth/operation-not-supported-in-this-environment':
+      return 'O navegador bloqueou a janela de login. '
+        +'Libera popups pra este site e tenta de novo.';
+    default:
+      return 'Nao consegui falar com o servico de contas ('
+        +codigo+'). Tenta de novo.';
+  }
+}
 window.__clConta={resultado:null,
-  chamar:function(metodo,cfg,args){
+  // Serializado: uma chamada por vez, na ordem. Se o conta.gd der
+  // timeout numa chamada lenta e despachar a proxima, ela espera a
+  // anterior terminar em vez de disputar o slot de resultado — e
+  // cada resultado carrega o _id da propria chamada, pro conta.gd
+  // ignorar resultado velho. Sem id (chamador antigo), limpa o
+  // slot na hora, como antes.
+  chamar:function(metodo,cfg,args,id){
     try{
-      window.__clConta.resultado=null;
-      iniciar(cfg).then(function(){
-        return metodos[metodo].apply(null,args||[]);
+      if(id===undefined||id===null)window.__clConta.resultado=null;
+      fila=fila.then(function(){
+        return iniciar(cfg).then(function(){
+          return metodos[metodo].apply(null,args||[]);
+        });
       }).then(function(r){
+        if(id!==undefined&&id!==null)r._id=id;
         window.__clConta.resultado=r;
       }).catch(function(e){
         var codigo=(e&&e.code)||'rede';
-        var mensagem='Nao consegui falar com o servico de contas.';
-        if(codigo==='nome_existe')mensagem='Esse nome ja existe.';
-        else if(codigo==='auth/popup-closed-by-user'||codigo==='auth/cancelled-popup-request')
-          mensagem='Login cancelado.';
-        else if(codigo==='auth/network-request-failed')
-          mensagem='Sem internet pra falar com o servico de contas.';
-        window.__clConta.resultado={estado:'erro',codigo:codigo,mensagem:mensagem};
+        // Mensagem especifica do metodo (deslogar/vincular) manda;
+        // o mapa por codigo e so pra quem nao trouxe a sua.
+        var r={estado:'erro',codigo:codigo,
+          mensagem:(e&&e.mensagem)||mensagemErro(codigo)};
+        if(id!==undefined&&id!==null)r._id=id;
+        window.__clConta.resultado=r;
       });
       return 'ok';
     }catch(e){return 'erro';}
