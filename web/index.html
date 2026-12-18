@@ -112,7 +112,7 @@ body {
 
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":4686828,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":8518120,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
@@ -387,6 +387,48 @@ var metodos={
     if(!user)return Promise.reject({code:'sem_login'});
     return user.getIdToken().then(function(t){
       return {estado:'ok',token:t};});
+  },
+  // Ranqueada: SO leitura (ponto/patente quem escreve e o servidor;
+  // regras: qualquer logado le ranqueada/{uid} pro leaderboard).
+  // Contrato em scripts/conta.gd: chamar('ranqueada',cfg,[limite])
+  // -> {estado:'ok',minha:{...}|null,top_pontos:[...],top_nivel:[...]}
+  // minha=null = nunca jogou ranqueada (Escravo 1, 0 pontos na UI).
+  // Espera a sessao restaurar (usuarioAtual) porque a leitura pode
+  // ser pedida logo na abertura do menu, antes do currentUser voltar.
+  ranqueada:function(limite){
+    var n=parseInt(limite,10);
+    if(!(n>0))n=50;
+    if(n>100)n=100;
+    function linha(doc){
+      var d=doc.data()||{};
+      return {uid:d.uid||doc.id,nome:d.nome||'',genero:d.genero||'M',
+        pontos:d.pontos||0,patente_indice:d.patente_indice||0,
+        nivel_conta:d.nivel_conta||0,xp:d.xp||0,
+        vitorias:d.vitorias||0,empates:d.empates||0,
+        derrotas:d.derrotas||0,partidas:d.partidas||0};
+    }
+    return usuarioAtual().then(function(user){
+      if(!user)throw {code:'sem_login'};
+      var col=db.collection('ranqueada');
+      return Promise.all([
+        col.doc(user.uid).get(),
+        col.orderBy('pontos','desc').limit(n).get(),
+        // Um orderBy so (indice automatico): nivel_conta desc; o
+        // desempate por xp e local, sem exigir indice composto no
+        // Firestore (que pediria passo manual no console).
+        col.orderBy('nivel_conta','desc').limit(n).get()
+      ]);
+    }).then(function(rs){
+      var topPontos=[],topNivel=[];
+      rs[1].forEach(function(doc){topPontos.push(linha(doc));});
+      rs[2].forEach(function(doc){topNivel.push(linha(doc));});
+      topNivel.sort(function(a,b){
+        return (b.nivel_conta-a.nivel_conta)||(b.xp-a.xp)
+          ||(b.pontos-a.pontos);});
+      return {estado:'ok',
+        minha:rs[0].exists?linha(rs[0]):null,
+        top_pontos:topPontos,top_nivel:topNivel};
+    });
   }
 };
 window.__clConta={resultado:null,
