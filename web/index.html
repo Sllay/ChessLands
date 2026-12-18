@@ -96,14 +96,15 @@ body {
 <meta name="theme-color" content="#2a1a4a"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="apple-mobile-web-app-title" content="ChessLands"><link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="apple-touch-icon.png">
 	<style>
 #status { background: radial-gradient(ellipse at 50% 35%, #2a1a4a 0%, #180e2c 70%) !important; }
-/* Splash = arte do ChessLands (assets/icone.png, rainha branca/
-   castelo roxo), nunca a logo da Godot: tamanho natural com teto
-   de 46% da altura / 72% da largura, sem esticar (width/height
-   auto vencem o fullsize--true de export velho). */
-#status-splash { max-height: 46% !important; max-width: 72% !important;
+/* Splash = rainha recortada com fundo TRANSPARENTE
+   (assets/splash_rainha_transparente.png), nunca a logo da
+   Godot nem o icone quadrado opaco: sem moldura/sombra, teto
+   de 38vh/44vw pra nao tapar titulo nem barra de % (pedido
+   do Badking 2026-12-18: icone cobria fundo e titulo). */
+#status-splash { max-height: 38vh !important; max-width: 44vw !important;
 	width: auto !important; height: auto !important; object-fit: contain;
-	border: 2px solid rgba(217,180,91,.55); border-radius: 24px;
-	box-shadow: 0 10px 34px rgba(0,0,0,.55); }
+	border: none !important; border-radius: 0 !important;
+	box-shadow: none !important; background: transparent !important; }
 #cl-loading-aviso { color: #cdbcf2; font-family: Georgia, 'Times New Roman', serif;
 	font-size: clamp(13px, 3.2vw, 17px); text-align: center; line-height: 1.45;
 	margin: 12px 20px 0; max-width: min(520px, 86vw); }
@@ -142,9 +143,9 @@ if ('serviceWorker' in navigator) {
 		</noscript>
 
 		<div id="status">
-			<img id="status-splash" class="show-image--true fullsize--false use-filter--true" src="index.png" alt="">
 			<div id="cl-loading-titulo">ChessLands</div>
-<div id="cl-loading-texto">Acordando o servidor…</div>
+<img id="status-splash" class="show-image--true fullsize--false use-filter--true" src="index.png" alt="">
+			<div id="cl-loading-texto">Acordando o servidor…</div>
 <div id="cl-loading-aviso" hidden></div>
 <progress id="status-progress"></progress>
 			<div id="status-notice"></div>
