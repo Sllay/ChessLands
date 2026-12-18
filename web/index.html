@@ -112,7 +112,7 @@ body {
 
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":3513924,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":3551500,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
@@ -222,6 +222,129 @@ if ('serviceWorker' in navigator) {
 		navigator.serviceWorker.register('sw.js').catch(function () {});
 	});
 }
+</script>
+<script>
+(function(){
+var SDK='https://www.gstatic.com/firebasejs/10.14.1/';
+var app=null,auth=null,db=null,carregando=null;
+function carregarScript(src){return new Promise(function(res,rej){
+  var el=document.createElement('script');el.src=src;
+  el.onload=res;el.onerror=function(){rej(new Error('sdk'));};
+  document.head.appendChild(el);});}
+function iniciar(cfg){
+  if(app)return Promise.resolve();
+  if(carregando)return carregando;
+  carregando=carregarScript(SDK+'firebase-app-compat.js')
+    .then(function(){return carregarScript(SDK+'firebase-auth-compat.js');})
+    .then(function(){return carregarScript(SDK+'firebase-firestore-compat.js');})
+    .then(function(){
+      app=firebase.initializeApp(cfg);
+      auth=firebase.auth();db=firebase.firestore();
+      return auth.setPersistence(firebase.auth.Auth.Persistence.LOCAL);
+    });
+  return carregando;
+}
+function perfilDe(uid){
+  return db.collection('perfis').doc(uid).get().then(function(doc){
+    if(!doc.exists)return null;
+    var d=doc.data();
+    return {nome:d.nome_exibicao||'',genero:d.genero||'M'};
+  });
+}
+function resultadoLogin(user){
+  return perfilDe(user.uid).then(function(perfil){
+    return {estado:'ok',logado:true,uid:user.uid,
+      provedor:user.isAnonymous?'convidado':'google',perfil:perfil};
+  });
+}
+function usuarioAtual(){
+  return new Promise(function(res){
+    var parar=auth.onAuthStateChanged(function(u){parar();res(u);});
+  });
+}
+var metodos={
+  sessao:function(){
+    return auth.getRedirectResult().then(function(r){
+      if(r&&r.user)return resultadoLogin(r.user);
+      return usuarioAtual().then(function(u){
+        if(!u)return {estado:'ok',logado:false,perfil:null};
+        return resultadoLogin(u);
+      });
+    });
+  },
+  google:function(){
+    var provedor=new firebase.auth.GoogleAuthProvider();
+    return auth.signInWithPopup(provedor).then(function(r){
+      return resultadoLogin(r.user);
+    }).catch(function(e){
+      if(e&&(e.code==='auth/popup-blocked'||e.code==='auth/operation-not-supported-in-this-environment')){
+        return auth.signInWithRedirect(provedor).then(function(){
+          return {estado:'ok',logado:false,redirecionando:true,perfil:null};
+        });
+      }
+      throw e;
+    });
+  },
+  convidado:function(){
+    if(auth.currentUser)return resultadoLogin(auth.currentUser);
+    return auth.signInAnonymously().then(function(r){
+      return resultadoLogin(r.user);
+    });
+  },
+  verificar_nome:function(nomeMinusculo){
+    return db.collection('nomes').doc(nomeMinusculo).get().then(function(doc){
+      var meu=auth.currentUser&&doc.exists&&doc.data().uid===auth.currentUser.uid;
+      return {estado:'ok',existe:doc.exists&&!meu};
+    });
+  },
+  registrar:function(nome,genero){
+    var user=auth.currentUser;
+    if(!user)return Promise.reject({code:'sem_login'});
+    var minusculo=nome.toLowerCase();
+    var refNome=db.collection('nomes').doc(minusculo);
+    var refPerfil=db.collection('perfis').doc(user.uid);
+    var provedor=user.isAnonymous?'convidado':'google';
+    return db.runTransaction(function(tx){
+      return tx.get(refNome).then(function(doc){
+        if(doc.exists&&doc.data().uid!==user.uid){
+          var erro=new Error('nome_existe');erro.code='nome_existe';throw erro;
+        }
+        if(!doc.exists){
+          tx.set(refNome,{uid:user.uid,nome_exibicao:nome,
+            nome_minusculo:minusculo,genero:genero,
+            criado_em:firebase.firestore.FieldValue.serverTimestamp()});
+        }
+        tx.set(refPerfil,{nome_exibicao:nome,nome_minusculo:minusculo,
+          genero:genero,provedor:provedor});
+      });
+    }).then(function(){
+      return {estado:'ok',uid:user.uid,provedor:provedor,
+        perfil:{nome:nome,genero:genero}};
+    });
+  }
+};
+window.__clConta={resultado:null,
+  chamar:function(metodo,cfg,args){
+    try{
+      window.__clConta.resultado=null;
+      iniciar(cfg).then(function(){
+        return metodos[metodo].apply(null,args||[]);
+      }).then(function(r){
+        window.__clConta.resultado=r;
+      }).catch(function(e){
+        var codigo=(e&&e.code)||'rede';
+        var mensagem='Nao consegui falar com o servico de contas.';
+        if(codigo==='nome_existe')mensagem='Esse nome ja existe.';
+        else if(codigo==='auth/popup-closed-by-user'||codigo==='auth/cancelled-popup-request')
+          mensagem='Login cancelado.';
+        else if(codigo==='auth/network-request-failed')
+          mensagem='Sem internet pra falar com o servico de contas.';
+        window.__clConta.resultado={estado:'erro',codigo:codigo,mensagem:mensagem};
+      });
+      return 'ok';
+    }catch(e){return 'erro';}
+  }};
+})();
 </script>
 </body>
 </html>
