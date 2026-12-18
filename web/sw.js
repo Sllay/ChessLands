@@ -7,8 +7,8 @@
 // pro fetch, entao ao guardar no cache removemos content-encoding/
 // content-length, senao o cache serviria corpo puro com cabecalho
 // gzip e o jogo nao abria offline.
-// 19b9509cd04c e carimbado pelo web-build/montar-web.py a cada build.
-const CACHE = 'chesslands-19b9509cd04c';
+// 2ea0a16bcb69 e carimbado pelo web-build/montar-web.py a cada build.
+const CACHE = 'chesslands-2ea0a16bcb69';
 const SHELL = [
 	'./',
 	'index.html',
@@ -55,6 +55,10 @@ self.addEventListener('fetch', (evento) => {
 	if (request.method !== 'GET') return;
 	const url = new URL(request.url);
 	if (url.origin !== self.location.origin) return;
+	// Helper de login do Firebase (proxy /__/auth/ na mesma
+	// origem): nunca cachear nem interceptar, senao o retorno
+	// do redirect do Google pode ser servido velho do cache.
+	if (url.pathname.startsWith('/__/')) return;
 	const ehIcone = /\.(png|webmanifest)$/.test(url.pathname);
 	if (ehIcone) {
 		// Cache-first: icone/manifest nao mudam dentro da versao.

@@ -112,7 +112,7 @@ body {
 
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":8558420,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":4736916,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
@@ -235,9 +235,70 @@ function carregarScript(nome,chave){return new Promise(function(res,rej){
   el.onload=function(){sdkOk[chave]=true;res();};
   el.onerror=function(){rej({code:'sdk_indisponivel'});};
   document.head.appendChild(el);});}
+// authDomain na MESMA origem do jogo (chesslands.onrender.com):
+// o servidor faz proxy transparente de /__/auth/ pro
+// chess-lands-66a8b.firebaseapp.com (servidor.py). Sem isso, o
+// redirect do Google volta mas o resultado se perde: o helper
+// mora em outra origem e o Chrome Android particiona o storage
+// de terceiros (getRedirectResult=null, loop pra tela de login).
+// Fora do dominio oficial (localhost etc.) mantem o firebaseapp.
+function cfgEfetiva(cfg){
+  var c={};for(var k in cfg)c[k]=cfg[k];
+  try{
+    if(window.location&&window.location.hostname
+        &&/\.onrender\.com$/.test(window.location.hostname))
+      c.authDomain=window.location.hostname;
+  }catch(e){}
+  return c;
+}
+function mesmaOrigemAuth(){
+  try{return !!(window.location
+    &&/\.onrender\.com$/.test(window.location.hostname));}
+  catch(e){return false;}
+}
+// Mobile/PWA: popup vira aba/pagina separada e o resultado nunca
+// volta pra pagina do jogo (popup-closed-by-user espurio, loop).
+// Nesses casos o fluxo e redirect de pagina inteira, com o estado
+// pendente persistido pra tratar o retorno no boot (sessao()).
+function fluxoRedirect(){
+  try{
+    if(window.matchMedia
+        &&window.matchMedia('(display-mode: standalone)').matches)
+      return true;
+    if(window.navigator&&window.navigator.standalone)return true;
+    var ua=(window.navigator&&window.navigator.userAgent)||'';
+    return /Android|iPhone|iPad|iPod/i.test(ua);
+  }catch(e){return false;}
+}
+var CHAVE_PENDENTE='cl_auth_pendente';
+function gravarPendente(tipo){
+  try{window.localStorage.setItem(CHAVE_PENDENTE,
+    JSON.stringify({tipo:tipo,ts:Date.now()}));}catch(e){}
+  window.__clAuthPendente=tipo;
+}
+function lerPendente(){
+  try{
+    var bruto=window.localStorage.getItem(CHAVE_PENDENTE);
+    if(!bruto)return '';
+    var p=JSON.parse(bruto);
+    // Pendente velho (>15 min) nao e retorno de redirect: limpa
+    // pra nao assustar um boot normal com erro fantasma.
+    if(!p||!p.tipo||Date.now()-(p.ts||0)>15*60*1000){
+      limparPendente();return '';}
+    return p.tipo;
+  }catch(e){return '';}
+}
+function limparPendente(){
+  try{window.localStorage.removeItem(CHAVE_PENDENTE);}catch(e){}
+  window.__clAuthPendente='';
+}
+// Expoe sincrono pro conta.gd decidir no boot (antes do SDK
+// carregar) se ha retorno de redirect pra tratar.
+window.__clAuthPendente=lerPendente();
 function iniciar(cfg){
   if(app&&auth&&db)return Promise.resolve();
   if(carregando)return carregando;
+  cfg=cfgEfetiva(cfg);
   carregando=carregarScript('firebase-app-compat.js','app')
     .then(function(){return carregarScript('firebase-auth-compat.js','auth');})
     .then(function(){return carregarScript('firebase-firestore-compat.js','firestore');})
@@ -364,25 +425,107 @@ function registrarDoc(user,nome,genero){
       perfil:{nome:nome,genero:genero}};
   });
 }
+function mensagemVinculo(codigo){
+  var mensagem='Não consegui vincular com o Google agora. '
+    +'Você continua como convidado, sem perder nada.';
+  if(codigo==='auth/credential-already-in-use'
+      ||codigo==='auth/email-already-in-use'
+      ||codigo==='auth/account-exists-with-different-credential')
+    mensagem='Essa conta Google já tem uma conta no '
+      +'ChessLands. Você continua como convidado, sem perder '
+      +'nada. Pra usar a outra conta, desloga e entra com '
+      +'esse Google.';
+  else if(codigo==='auth/popup-closed-by-user'
+      ||codigo==='auth/cancelled-popup-request')
+    mensagem='Vinculação cancelada. Você continua como '
+      +'convidado, sem perder nada.';
+  else if(codigo==='auth/popup-blocked'
+      ||codigo==='auth/operation-not-supported-in-this-environment')
+    mensagem='O navegador bloqueou a janela do Google. '
+      +'Libera popups pra este site e tenta de novo — você '
+      +'continua como convidado, sem perder nada.';
+  else if(codigo==='auth/network-request-failed')
+    mensagem='Sem internet pra vincular com o Google. Você '
+      +'continua como convidado, sem perder nada.';
+  else if(codigo==='auth/requires-recent-login')
+    mensagem='Por segurança, desloga e entra de novo como '
+      +'convidado antes de vincular o Google. Nada foi perdido.';
+  else if(codigo==='redirect_sem_resultado')
+    mensagem='A vinculação com o Google não concluiu. Você '
+      +'continua como convidado, sem perder nada — tenta de novo.';
+  return mensagem;
+}
 var metodos={
+  // Boot: PRIMEIRO colhe o retorno do redirect (mobile/PWA),
+  // antes de qualquer tela de login. O estado pendente gravado
+  // antes de sair diz o que esperar (google|vincular); sem
+  // resultado e sem sessao Google, e erro claro — nunca volta
+  // pra tela de escolha em silencio (era o loop do Android).
   sessao:function(){
+    var pendente=lerPendente();
     return auth.getRedirectResult().then(function(r){
-      if(r&&r.user)return resultadoLogin(r.user);
+      if(r&&r.user){
+        limparPendente();
+        return resultadoLogin(r.user).then(function(res){
+          res.pendente=pendente;return res;});
+      }
       return usuarioAtual().then(function(u){
+        if(u&&!u.isAnonymous){
+          // Resultado ja consumido/sessao restaurada: sucesso.
+          limparPendente();
+          return resultadoLogin(u).then(function(res){
+            res.pendente=pendente;return res;});
+        }
+        if(pendente){
+          limparPendente();
+          if(pendente==='vincular')
+            return {estado:'ok',logado:!!u,uid:u?u.uid:'',
+              provedor:'convidado',perfil:null,pendente:pendente,
+              vinculo_erro:{codigo:'redirect_sem_resultado',
+                mensagem:mensagemVinculo('redirect_sem_resultado')}};
+          return {estado:'erro',codigo:'redirect_sem_resultado',
+            pendente:pendente,
+            mensagem:'O login com o Google não concluiu. '
+              +'Tenta de novo ou entra como convidado.'};
+        }
         if(!u)return {estado:'ok',logado:false,perfil:null};
         return resultadoLogin(u);
       });
+    }).catch(function(e){
+      var codigo=(e&&e.code)||'rede';
+      if(!pendente)throw e;
+      limparPendente();
+      if(pendente==='vincular')
+        return {estado:'ok',logado:true,provedor:'convidado',
+          perfil:null,pendente:pendente,
+          vinculo_erro:{codigo:codigo,
+            mensagem:mensagemVinculo(codigo)}};
+      return {estado:'erro',codigo:codigo,pendente:pendente,
+        mensagem:mensagemErro(codigo)};
     });
   },
   google:function(){
     var provedor=new firebase.auth.GoogleAuthProvider();
     return usuarioAtual().then(function(u){
       if(u&&!u.isAnonymous)return resultadoLogin(u);
+      if(fluxoRedirect()){
+        gravarPendente('google');
+        return auth.signInWithRedirect(provedor).then(function(){
+          return {estado:'ok',logado:false,redirecionando:true,
+            perfil:null};
+        });
+      }
       return auth.signInWithPopup(provedor).then(function(r){
         return resultadoLogin(r.user);
       });
     }).catch(function(e){
-      if(e&&(e.code==='auth/popup-blocked'||e.code==='auth/operation-not-supported-in-this-environment')){
+      if(e&&(e.code==='auth/popup-blocked'||e.code==='auth/operation-not-supported-in-this-environment')
+          &&mesmaOrigemAuth()){
+        // Popup bloqueado no dominio oficial: redirect funciona
+        // (helper na mesma origem via proxy) e o retorno e
+        // tratado no boot. Fora dele, redirect perderia o
+        // resultado — melhor o erro claro de popup bloqueado.
+        gravarPendente('google');
         return auth.signInWithRedirect(provedor).then(function(){
           return {estado:'ok',logado:false,redirecionando:true,perfil:null};
         });
@@ -408,6 +551,7 @@ var metodos={
   // ok igual (ja_estava_fora). O conta.gd so apaga o local depois
   // deste ok; erro = continua logado, nada apagado.
   deslogar:function(){
+    limparPendente();
     return usuarioAtual().then(function(user){
       if(!user)return {estado:'ok',deslogado:true,ja_estava_fora:true};
       return auth.signOut().then(function(){
@@ -419,12 +563,13 @@ var metodos={
           +'continua logado — tenta de novo em uns segundos.'};
     });
   },
-  // Vincular convidado->Google: linkWithPopup no usuario anonimo
-  // atual = MESMO uid (nome/genero/carteira/skins/progresso ficam).
-  // Sem redirect de proposito: voltar do redirect recarrega o jogo
-  // e o conta.cfg local seguiria 'convidado'; popup bloqueado vira
-  // mensagem clara e continua convidado. Google que ja tem conta
-  // no jogo = auth/credential-already-in-use, nada muda.
+  // Vincular convidado->Google: MESMO uid (nome/genero/
+  // carteira/skins/progresso ficam). Desktop: linkWithPopup.
+  // Mobile/PWA: linkWithRedirect (popup vira pagina separada e
+  // o resultado se perde = "vinculacao cancelada" espuria); o
+  // retorno e tratado no boot em sessao(), que devolve
+  // pendente='vincular' pro conta.gd emitir vinculo_concluido/
+  // falhou e atualizar o conta.cfg local pra 'google'.
   vincular_google:function(){
     function jaVinculado(user){
       return sincronizarProvedor(user).then(function(r){
@@ -439,6 +584,13 @@ var metodos={
           +'navegador. Você continua como convidado, sem perder nada.'};
       if(!user.isAnonymous)return jaVinculado(user);
       var provedor=new firebase.auth.GoogleAuthProvider();
+      if(fluxoRedirect()){
+        gravarPendente('vincular');
+        return user.linkWithRedirect(provedor).then(function(){
+          return {estado:'ok',redirecionando:true,vinculado:false,
+            uid:user.uid,provedor:'convidado',perfil:null};
+        });
+      }
       return user.linkWithPopup(provedor).then(function(r){
         var u=(r&&r.user)||user;
         // Token forcado: claim sign_in_provider vira google.com,
@@ -454,31 +606,16 @@ var metodos={
         var codigo=(e&&e.code)||'rede';
         if(codigo==='auth/provider-already-linked')
           return jaVinculado(user);
-        var mensagem='Não consegui vincular com o Google agora. '
-          +'Você continua como convidado, sem perder nada.';
-        if(codigo==='auth/credential-already-in-use'
-            ||codigo==='auth/email-already-in-use'
-            ||codigo==='auth/account-exists-with-different-credential')
-          mensagem='Essa conta Google já tem uma conta no '
-            +'ChessLands. Você continua como convidado, sem perder '
-            +'nada. Pra usar a outra conta, desloga e entra com '
-            +'esse Google.';
-        else if(codigo==='auth/popup-closed-by-user'
-            ||codigo==='auth/cancelled-popup-request')
-          mensagem='Vinculação cancelada. Você continua como '
-            +'convidado, sem perder nada.';
-        else if(codigo==='auth/popup-blocked'
+        if((codigo==='auth/popup-blocked'
             ||codigo==='auth/operation-not-supported-in-this-environment')
-          mensagem='O navegador bloqueou a janela do Google. '
-            +'Libera popups pra este site e tenta de novo — você '
-            +'continua como convidado, sem perder nada.';
-        else if(codigo==='auth/network-request-failed')
-          mensagem='Sem internet pra vincular com o Google. Você '
-            +'continua como convidado, sem perder nada.';
-        else if(codigo==='auth/requires-recent-login')
-          mensagem='Por segurança, desloga e entra de novo como '
-            +'convidado antes de vincular o Google. Nada foi perdido.';
-        throw {code:codigo,mensagem:mensagem};
+            &&mesmaOrigemAuth()){
+          gravarPendente('vincular');
+          return user.linkWithRedirect(provedor).then(function(){
+            return {estado:'ok',redirecionando:true,vinculado:false,
+              uid:user.uid,provedor:'convidado',perfil:null};
+          });
+        }
+        throw {code:codigo,mensagem:mensagemVinculo(codigo)};
       });
     });
   },
