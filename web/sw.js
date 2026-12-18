@@ -7,8 +7,8 @@
 // pro fetch, entao ao guardar no cache removemos content-encoding/
 // content-length, senao o cache serviria corpo puro com cabecalho
 // gzip e o jogo nao abria offline.
-// e7c989343d6f e carimbado pelo web-build/montar-web.py a cada build.
-const CACHE = 'chesslands-e7c989343d6f';
+// ecec3241f170 e carimbado pelo web-build/montar-web.py a cada build.
+const CACHE = 'chesslands-ecec3241f170';
 const SHELL = [
 	'./',
 	'index.html',
