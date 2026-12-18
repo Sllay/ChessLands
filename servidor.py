@@ -77,9 +77,15 @@
 # paga NUNCA migra (local nunca ganhou paga de verdade), uma vez
 # so por uid (transacao deterministica) e so pra carteira nova/
 # zerada — carteira com saldo nao e sobrescrita nem somada.
-import asyncio, base64, hashlib, json, mimetypes, os, re, secrets, signal
+#
+# Sistemas (eventos/missoes/gacha/amigos/correio/banimento) e painel
+# dev: protocolo completo no comentario da secao "Sistemas" mais
+# abaixo. Resumo: presenca via autenticar com nome/genero, acoes via
+# {"tipo":"sistema",...}, push pra conexao de presenca, painel em
+# GET /dev com API dev por WebSocket (chave CHESSLANDS_DEV_CHAVE).
+import asyncio, base64, hashlib, hmac, json, mimetypes, os, re, secrets, signal
 import threading, time, urllib.error, urllib.parse, urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 import chess
@@ -151,6 +157,19 @@ def processar_http(conexao, requisicao):
         # sincroniza preco/ativo/ordem daqui ao abrir a loja.
         return _resposta_http(200, json.dumps(catalogo_loja()),
                               "application/json")
+    if caminho in ("/dev", "/dev/"):
+        # Painel dev (ver secao Painel dev): pagina GET inline; a
+        # API vai por WebSocket {"tipo":"dev",...} com a chave no
+        # corpo da mensagem (process_request do websockets nao
+        # entrega body de POST e chave nunca vai em URL). Sem
+        # CHESSLANDS_DEV_CHAVE no ambiente: 503, painel desativado.
+        if not _chave_dev():
+            return _resposta_http(503,
+                "ChessLands - painel dev desativado: defina a "
+                "variavel CHESSLANDS_DEV_CHAVE no servidor.",
+                "text/plain; charset=utf-8")
+        return _resposta_http(200, PAGINA_DEV_HTML,
+                              "text/html; charset=utf-8")
     if caminho == "/economia-status":
         # Vale pras duas fontes da credencial (variavel ou Secret
         # File) e so diz true com JSON valido — sem expor segredo.
@@ -174,7 +193,7 @@ def processar_http(conexao, requisicao):
         or mimetypes.guess_type(arquivo.name)[0] or "application/octet-stream"
     return _resposta_http(200, arquivo.read_bytes(), tipo)
 
-MAX_MSG = 4096         # bytes por mensagem (ID token Firebase ~1 KB)
+MAX_MSG = 16384        # bytes por mensagem (token ~1 KB; correio dev)
 MAX_SALAS = 200
 RATE_JANELA = 10.0     # segundos
 RATE_MAX = 30          # mensagens por janela, por conexao
@@ -238,7 +257,9 @@ async def tratar(ws):
     # codigo/cor no outro. As variaveis locais sincronizam com o
     # dict no inicio de cada mensagem e de volta no fim (toda
     # branch que muda estado cai no fim do laco, sem continue).
-    estado = {"codigo": None, "cor": None, "uid": None, "provedor": ""}
+    estado = {"codigo": None, "cor": None, "uid": None, "provedor": "",
+              "nome": "", "genero": "M", "presenca": False,
+              "dev_tentativas": []}
     conexoes[ws] = estado
     codigo = None
     cor = None  # True = brancas, False = pretas
@@ -277,6 +298,12 @@ async def tratar(ws):
                 if dados.get("token"):
                     uid = await asyncio.to_thread(
                         validar_id_token, dados["token"]) or uid
+                ban = await asyncio.to_thread(verificar_banimento, uid) \
+                    if uid else None
+                if ban:
+                    await enviar(ws, {"tipo": "erro", "motivo": "banido",
+                                      "mensagem": mensagem_banimento(ban)})
+                    continue
                 codigo = novo_codigo()
                 # Cor sorteada (cliente novo manda nome/genero; cliente
                 # antigo, sem nome, mantem o comportamento antigo:
@@ -302,6 +329,12 @@ async def tratar(ws):
                 if dados.get("token"):
                     uid = await asyncio.to_thread(
                         validar_id_token, dados["token"]) or uid
+                ban = await asyncio.to_thread(verificar_banimento, uid) \
+                    if uid else None
+                if ban:
+                    await enviar(ws, {"tipo": "erro", "motivo": "banido",
+                                      "mensagem": mensagem_banimento(ban)})
+                    continue
                 alvo = str(dados.get("codigo", "")).strip().upper()[:8]
                 sala = salas.get(alvo)
                 # "iniciou" impede um terceiro de ocupar o lugar de quem
@@ -330,16 +363,41 @@ async def tratar(ws):
                 else:
                     await enviar(ws, {"tipo": "erro", "mensagem": "Sala nao encontrada ou cheia"})
             elif tipo == "autenticar":
+                # Presenca: nome/genero opcionais registram uid ->
+                # conexoes online (push de amigos/correio). Banido:
+                # ok=false, banido=true, sem presenca.
                 identidade = await asyncio.to_thread(
                     validar_identidade, dados.get("token", ""))
                 if identidade:
+                    if uid and uid != identidade["uid"]:
+                        _remover_presenca(ws, estado)
                     uid = identidade["uid"]
                     estado["provedor"] = identidade["provedor"]
-                if uid and codigo in salas and cor is not None:
-                    salas[codigo]["uids"][0 if cor else 1] = uid
-                if uid:  # carteira zerada + pack padrao, se faltarem
-                    asyncio.create_task(asyncio.to_thread(garantir_conta, uid))
-                await enviar(ws, {"tipo": "autenticado", "ok": bool(uid)})
+                if dados.get("nome"):
+                    perfil = perfil_de(dados)
+                    estado["nome"] = perfil["nome"]
+                    estado["genero"] = perfil["genero"]
+                ban = await asyncio.to_thread(verificar_banimento, uid) \
+                    if uid else None
+                if ban:
+                    _remover_presenca(ws, estado)
+                    await enviar(ws, {"tipo": "autenticado", "ok": False,
+                        "banido": True,
+                        "mensagem": mensagem_banimento(ban)})
+                elif not uid:
+                    await enviar(ws, {"tipo": "autenticado", "ok": False,
+                        "banido": False,
+                        "mensagem": "Sessao invalida. Entra de novo."})
+                else:
+                    if codigo in salas and cor is not None:
+                        salas[codigo]["uids"][0 if cor else 1] = uid
+                    else:
+                        _registrar_presenca(ws, estado, uid)
+                    # carteira zerada + pack padrao, se faltarem
+                    asyncio.create_task(
+                        asyncio.to_thread(garantir_conta, uid))
+                    await enviar(ws, {"tipo": "autenticado", "ok": True,
+                        "banido": False, "mensagem": ""})
             elif tipo == "recompensa_bot":
                 # Relato do cliente (partida local): exige conta e
                 # partida minima; teto/cooldown/idempotencia em
@@ -351,8 +409,19 @@ async def tratar(ws):
                 partida_id = str(dados.get("partida_id", ""))
                 resultado = str(dados.get("resultado", ""))
                 dificuldade = str(dados.get("dificuldade", "medio"))
+                # detalhe_resultado="afogamento": empate por
+                # stalemate contra o bot (evento afogar_rei).
+                detalhe = str(dados.get("detalhe_resultado", ""))[:32]
                 lances = dados.get("lances"); duracao = dados.get("duracao_seg")
-                if not uid:
+                ban = await asyncio.to_thread(verificar_banimento, uid) \
+                    if uid else None
+                if ban:
+                    await enviar(ws, {"tipo": "recompensa", "origem": "bot",
+                        "partida_id": partida_id, "creditado": False,
+                        "motivo": "banido", "gratis_delta": 0,
+                        "xp_delta": 0, "carteira": None,
+                        "mensagem": mensagem_banimento(ban)})
+                elif not uid:
                     await enviar(ws, {"tipo": "recompensa", "origem": "bot",
                         "partida_id": partida_id, "creditado": False,
                         "motivo": "sem_login", "gratis_delta": 0,
@@ -368,8 +437,15 @@ async def tratar(ws):
                         "motivo": "partida_curta", "gratis_delta": 0,
                         "xp_delta": 0, "carteira": None})
                 else:
-                    await _recompensar(ws, uid, partida_id, "bot",
-                                       resultado, dificuldade)
+                    r = await _recompensar(ws, uid, partida_id, "bot",
+                                           resultado, dificuldade)
+                    # Progresso de evento so com credito aceito
+                    # (teto/cooldown/minimos anti-farm valem) e
+                    # idempotente por partida_id no registro.
+                    if r and r.get("creditado"):
+                        await asyncio.to_thread(
+                            registrar_eventos_bot, uid, partida_id,
+                            resultado, dificuldade, detalhe)
             elif tipo == "migrar_local":
                 # Migracao do saldo local nao-verificado (conta que
                 # nasceu offline). Token exigido NA mensagem; valores
@@ -405,7 +481,15 @@ async def tratar(ws):
                         validar_id_token, dados["token"]) or uid
                 skin_id = str(dados.get("skin_id", ""))[:64]
                 moeda = str(dados.get("moeda", ""))[:16]
-                if not uid:
+                ban = await asyncio.to_thread(verificar_banimento, uid) \
+                    if uid else None
+                if ban:
+                    await enviar(ws, {"tipo": "compra", "skin_id": skin_id,
+                        "ok": False, "motivo": "banido",
+                        "gratis_delta": 0, "paga_delta": 0,
+                        "carteira": None,
+                        "mensagem": mensagem_banimento(ban)})
+                elif not uid:
                     await enviar(ws, {"tipo": "compra", "skin_id": skin_id,
                         "ok": False, "motivo": "sem_login",
                         "gratis_delta": 0, "paga_delta": 0,
@@ -423,6 +507,8 @@ async def tratar(ws):
                     uid = identidade["uid"]
                     estado["provedor"] = identidade["provedor"]
                 perfil = perfil_de(dados)
+                ban = await asyncio.to_thread(verificar_banimento, uid) \
+                    if identidade else None
                 if not identidade:
                     await enviar(ws, {"tipo": "ranqueada_erro",
                         "motivo": "sem_login",
@@ -431,6 +517,10 @@ async def tratar(ws):
                     await enviar(ws, {"tipo": "ranqueada_erro",
                         "motivo": "convidado",
                         "mensagem": "A ranqueada é só para contas Google. Convidado não joga ranqueada — entra com Google pra subir de patente."})
+                elif ban:
+                    await enviar(ws, {"tipo": "ranqueada_erro",
+                        "motivo": "banido",
+                        "mensagem": mensagem_banimento(ban)})
                 elif codigo is not None:
                     await enviar(ws, {"tipo": "ranqueada_erro",
                         "motivo": "ja_em_partida",
@@ -460,6 +550,14 @@ async def tratar(ws):
                                      if e["ws"] is not ws]
                 await enviar(ws, {"tipo": "ranqueada_saiu",
                                   "ok": len(fila_ranqueada) < antes})
+            elif tipo == "sistema":
+                await _tratar_sistema(ws, estado, dados)
+                # amigo_aceitar_convite pode ter virado esta conexao
+                # (e a do amigo) em conexao de partida.
+                codigo, cor, uid = (estado["codigo"], estado["cor"],
+                                    estado["uid"])
+            elif tipo == "dev":
+                await _tratar_dev(ws, estado, dados)
             elif tipo == "lance" and codigo in salas:
                 sala = salas[codigo]
                 tabuleiro = sala["tabuleiro"]
@@ -497,7 +595,19 @@ async def tratar(ws):
                 resultado = ""
                 if tabuleiro.is_checkmate():
                     resultado = "mate_brancas" if tabuleiro.turn == chess.BLACK else "mate_pretas"
-                elif tabuleiro.is_stalemate() or tabuleiro.is_insufficient_material() \
+                elif tabuleiro.is_stalemate():
+                    resultado = "empate"
+                    # Quem moveu afogou o rei inimigo (evento
+                    # afogar_rei); minimo de lances anti-farm igual
+                    # ao da recompensa online, idempotente por
+                    # partida no registro.
+                    uid_movedor = sala["uids"][0 if cor else 1]
+                    if uid_movedor and len(tabuleiro.move_stack) \
+                            >= ONLINE_MIN_LANCES:
+                        asyncio.create_task(asyncio.to_thread(
+                            registrar_afogamento_online, uid_movedor,
+                            sala["partida_id"]))
+                elif tabuleiro.is_insufficient_material() \
                         or tabuleiro.can_claim_fifty_moves() \
                         or tabuleiro.can_claim_threefold_repetition():
                     resultado = "empate"
@@ -534,6 +644,8 @@ async def tratar(ws):
     finally:
         fila_ranqueada[:] = [e for e in fila_ranqueada if e["ws"] is not ws]
         conexoes.pop(ws, None)
+        _remover_presenca(ws, estado)
+        await _cancelar_convites_do_uid(estado.get("uid"))
         codigo, cor, uid = estado["codigo"], estado["cor"], estado["uid"]
         if codigo in salas:
             sala = salas[codigo]
@@ -885,8 +997,11 @@ def decidir_credito(carteira, tx_existe, origem, resultado, dificuldade, agora):
     return None, nova, gratis, xp
 
 def carteira_publica(carteira):
+    # None = carteira desconhecida/nao lida: NUNCA devolver zeros
+    # (cliente zeraria o saldo exibido). Recusa com carteira None =
+    # cliente mantem o ultimo valor conhecido.
     if not carteira:
-        return {"gratis": 0, "paga": 0, "xp": 0, "nivel": 0, "verificado": True}
+        return None
     xp = int(carteira.get("xp", 0))
     return {"gratis": int(carteira.get("gratis", 0)),
             "paga": int(carteira.get("paga", 0)), "xp": xp,
@@ -1031,29 +1146,45 @@ def _fs(sa, metodo, caminho, corpo=None):
     except urllib.error.HTTPError as e:
         return e.code, {}
 
+def _valor_campo(v):
+    # Python -> valor Firestore REST (bool antes de int: bool e int).
+    if isinstance(v, bool):
+        return {"booleanValue": v}
+    if isinstance(v, int):
+        return {"integerValue": str(v)}
+    if isinstance(v, float):
+        return {"doubleValue": v}
+    if isinstance(v, dict):
+        return {"mapValue": {"fields": _campos(v)}}
+    if isinstance(v, (list, tuple)):
+        return {"arrayValue": {"values": [_valor_campo(x) for x in v]}}
+    if v is None:
+        return {"nullValue": None}
+    return {"stringValue": str(v)}
+
 def _campos(dados):
-    saida = {}
-    for k, v in dados.items():
-        if isinstance(v, bool):
-            saida[k] = {"booleanValue": v}
-        elif isinstance(v, int):
-            saida[k] = {"integerValue": str(v)}
-        else:
-            saida[k] = {"stringValue": str(v)}
-    return saida
+    return {k: _valor_campo(v) for k, v in dados.items()}
+
+def _ler_valor(v):
+    if "integerValue" in v:
+        return int(v["integerValue"])
+    if "doubleValue" in v:
+        return float(v["doubleValue"])
+    if "booleanValue" in v:
+        return bool(v["booleanValue"])
+    if "stringValue" in v:
+        return v["stringValue"]
+    if "timestampValue" in v:
+        return v["timestampValue"]
+    if "mapValue" in v:
+        return _ler_campos(v["mapValue"])
+    if "arrayValue" in v:
+        return [_ler_valor(x) for x in v["arrayValue"].get("values", [])]
+    return None
 
 def _ler_campos(doc):
-    saida = {}
-    for k, v in (doc or {}).get("fields", {}).items():
-        if "integerValue" in v:
-            saida[k] = int(v["integerValue"])
-        elif "booleanValue" in v:
-            saida[k] = bool(v["booleanValue"])
-        elif "stringValue" in v:
-            saida[k] = v["stringValue"]
-        elif "timestampValue" in v:
-            saida[k] = v["timestampValue"]
-    return saida
+    return {k: _ler_valor(v)
+            for k, v in (doc or {}).get("fields", {}).items()}
 
 def _creditar_firestore(sa, uid, partida_id, origem, resultado, dificuldade, agora):
     tx_id = id_transacao(uid, partida_id)
@@ -1820,11 +1951,2214 @@ async def _finalizar_ranqueada(sala, resultados):
 
 async def _recompensar(ws, uid, partida_id, origem, resultado, dificuldade="medio"):
     if not uid or ws is None:
-        return
+        return None
     r = await asyncio.to_thread(creditar, uid, partida_id, origem,
                                 resultado, dificuldade)
     await enviar(ws, {"tipo": "recompensa", "origem": origem,
                       "partida_id": partida_id, "resultado": resultado, **r})
+    return r
+
+
+# ================= Sistemas: eventos, missoes, gacha, amigos,
+# correio, banimento e painel dev =================
+# Protocolo (cliente conta.gd):
+# {"tipo":"autenticar","token":..,"nome":..,"genero":..} registra
+#   presenca (uid -> conexoes online); resposta
+#   {"tipo":"autenticado","ok":bool,"banido":bool,"mensagem":..}.
+# {"tipo":"sistema","token":..,"acao":"...","pedido_id":"...",
+#  "dados":{...}} -> {"tipo":"sistema_resultado","acao":..,
+#  "pedido_id":..,"ok":bool,"motivo":..,"mensagem":..,"dados":{...},
+#  "carteira":{...}|null}. Token vazio usa a conta ja autenticada
+#  nesta conexao; token presente invalido = sem_login (nunca herda
+#  identidade velha). carteira null = cliente mantem o ultimo valor
+#  (carteira_publica(None) e None, nunca zeros). Acoes: estado_conta,
+#  eventos, evento_coletar, missoes, missao_coletar, heartbeat,
+#  gacha_info, gacha_girar, amigos, amigo_pedir, amigo_responder,
+#  amigo_remover, amigo_convidar, amigo_aceitar_convite,
+#  amigo_recusar_convite, amigo_cancelar_convite, correio,
+#  correio_coletar, correio_coletar_tudo, correio_excluir,
+#  correio_ler. Banido/sem login/sem service account: ok=false com
+#  motivo banido|sem_login|backend_nao_configurado|
+#  backend_indisponivel, nunca sucesso fingido. Excecao documentada:
+#  gacha_info e eventos sao catalogo publico — sem backend/login
+#  respondem ok=true com progresso null (definicoes reais, nenhum
+#  progresso inventado); missoes e o resto exigem backend.
+# Push pro uid online (conexao de presenca): amigo_pedido{de_nome},
+# amigo_convite{convite_id,de_nome,expira_em},
+# amigo_convite_recusado{para_nome,convite_id,motivo: recusado|
+# cancelado|expirado} (para_nome = o outro jogador),
+# amigo_partida{codigo,cor,pronta:true,fen,oponente,nome_brancas,
+# nome_pretas,genero_brancas,genero_pretas} pros DOIS — a conexao
+# de presenca de cada um VIRA a da partida (estado codigo/cor/uid
+# gravado nelas, sala comum iniciada) e o cliente abre presenca
+# nova; correio_novo{nao_lidos}; banido{mensagem} (extra, so dev).
+# Colecoes novas (todas server-only nas regras, cliente nem le):
+# progresso/{uid}, pedidos/{uid}/itens/{outro_uid},
+# amizades/{uid}/amigos/{outro_uid}, correio/{uid}/itens/{id},
+# correio_global/{id}, correio_estado/{uid}/itens/{id},
+# banimentos/{uid}, dev_acoes/{id}. Carimbos novos sao epoch (int).
+# Painel dev: GET /dev (pagina inline) + API por WebSocket
+# {"tipo":"dev","acao":"login|buscar|ajustar_moedas|remover_skin|
+# banir|desbanir|deletar|enviar_correio|catalogo","chave":.. (so
+# login),"sessao":token,"dados":{...}} ->
+# {"tipo":"dev_resultado","acao":..,"ok":..,"motivo":..,"dados":{}}.
+# Motivo do WS: o process_request do websockets nao entrega body de
+# POST e uma segunda porta HTTP nao existe no Render (so PORT);
+# chave vai no corpo da mensagem WS, nunca em URL. Login valida a
+# chave (env CHESSLANDS_DEV_CHAVE, hmac.compare_digest, rate-limit
+# 5/min por conexao e por IP) e emite token de sessao assinado
+# HMAC com a propria chave, expira em 2h, guardado pelo painel em
+# sessionStorage. Sem env: /dev responde 503 e login dev responde
+# painel_desativado.
+
+presenca = {}   # uid -> set de ws de presenca (menu online)
+convites = {}   # convite_id -> {de_uid, para_uid, nomes, expira_em}
+_dev_login_ip = {}  # ip -> [timestamps de tentativas de login dev]
+
+MENSAGENS_MOTIVO = {
+    "banido": "Conta banida.",
+    "sem_login": "Entra com a tua conta primeiro.",
+    "backend_nao_configurado": "Servico de contas nao configurado no servidor.",
+    "backend_indisponivel": "Servico de contas indisponivel, tenta de novo.",
+    "conflito": "Conflito de escrita, tenta de novo.",
+    "acao_desconhecida": "Acao desconhecida.",
+    "dados_invalidos": "Dados invalidos.",
+    "nao_encontrado": "Nao encontrado.",
+    "ja_coletado": "Ja coletado.",
+    "ja_coletada": "Ja coletada.",
+    "nao_concluido": "Ainda nao concluido.",
+    "saldo_insuficiente": "Saldo insuficiente.",
+    "moeda_invalida": "Moeda invalida.",
+    "ja_amigos": "Voces ja sao amigos.",
+    "ja_pedido": "Pedido ja enviado.",
+    "auto_pedido": "Nao da pra adicionar voce mesmo.",
+    "pedido_inexistente": "Pedido nao existe mais.",
+    "alvo_offline": "Amigo offline agora.",
+    "alvo_indisponivel": "Amigo indisponivel agora.",
+    "convite_pendente": "Ja existe convite pendente entre voces.",
+    "convite_expirado": "Convite expirado.",
+    "convite_inexistente": "Convite nao existe mais.",
+    "nao_e_amigo": "So da pra convidar quem e teu amigo.",
+    "expirado": "Item expirado.",
+    "painel_desativado": "Painel dev desativado (sem CHESSLANDS_DEV_CHAVE).",
+    "chave_invalida": "Chave invalida.",
+    "sessao_invalida": "Sessao dev invalida ou expirada, entra de novo.",
+    "rate_limit": "Muitas tentativas, espera um minuto.",
+    "confirmacao_necessaria": "Confirmacao necessaria.",
+    "skin_padrao": "Skin padrao nao pode ser removida.",
+    "skin_inexistente": "Skin nao esta no cofre.",
+}
+
+def _sis(ok, motivo="", mensagem="", dados=None, carteira=None,
+         pushes=None):
+    """Resultado interno de uma acao sistema (sync, em thread)."""
+    return {"ok": bool(ok), "motivo": motivo,
+            "mensagem": mensagem or MENSAGENS_MOTIVO.get(motivo, ""),
+            "dados": dados or {}, "carteira": carteira,
+            "pushes": pushes or []}
+
+# --- Firestore generico: leitura, listagem e transacao com retry ---
+def _nome_doc(caminho):
+    return (f"projects/{PROJETO_FIREBASE}/databases/(default)"
+            f"/documents/{caminho}")
+
+def _com_query(caminho, params):
+    return caminho + ("&" if "?" in caminho else "?") + params
+
+def _ler_doc(sa, caminho):
+    """Dict de campos ou None (404). Erro de backend levanta."""
+    status, doc = _fs(sa, "GET", "/" + caminho)
+    if status == 200:
+        return _ler_campos(doc)
+    if status == 404:
+        return None
+    raise RuntimeError(f"GET {caminho} {status}")
+
+def _listar_docs(sa, colecao, limite=500):
+    """[(id, campos)] dos filhos diretos da colecao."""
+    status, dados = _fs(sa, "GET",
+                        f"/{colecao}?pageSize={int(limite)}")
+    if status == 404:
+        return []
+    if status != 200:
+        raise RuntimeError(f"LIST {colecao} {status}")
+    saida = []
+    for doc in dados.get("documents", []):
+        nome = doc.get("name", "")
+        saida.append((nome.rsplit("/", 1)[-1], _ler_campos(doc)))
+    return saida
+
+class _AbortarTx(Exception):
+    def __init__(self, resultado):
+        self.resultado = resultado
+
+def _executar_transacao(sa, funcao):
+    """funcao(ler, listar, ler_bruto) -> (resultado, writes).
+    ler(caminho) -> campos|None; listar(colecao) -> [(id,campos)];
+    ler_bruto(caminho) -> fields crus|None (snapshot ranqueada).
+    _AbortarTx(resultado) = recusa sem escrever. Commit 409 =
+    reler e tentar de novo (3x), padrao das transacoes existentes."""
+    for _tentativa in range(3):
+        status, dados = _fs(sa, "POST", ":beginTransaction",
+                            {"options": {"readWrite": {}}})
+        if status != 200:
+            raise RuntimeError(f"beginTransaction {status}")
+        tx = dados["transaction"]
+        q = "transaction=" + urllib.parse.quote(tx)
+        def ler(caminho):
+            s, doc = _fs(sa, "GET", _com_query("/" + caminho, q))
+            if s == 200:
+                return _ler_campos(doc)
+            if s == 404:
+                return None
+            raise RuntimeError(f"GET {caminho} {s}")
+        def ler_bruto(caminho):
+            s, doc = _fs(sa, "GET", _com_query("/" + caminho, q))
+            if s == 200:
+                return doc.get("fields", {})
+            if s == 404:
+                return None
+            raise RuntimeError(f"GET {caminho} {s}")
+        def listar(colecao):
+            s, resp = _fs(sa, "GET", _com_query(
+                f"/{colecao}?pageSize=500", q))
+            if s == 404:
+                return []
+            if s != 200:
+                raise RuntimeError(f"LIST {colecao} {s}")
+            return [(d.get("name", "").rsplit("/", 1)[-1],
+                     _ler_campos(d)) for d in resp.get("documents", [])]
+        try:
+            resultado, writes = funcao(ler, listar, ler_bruto)
+        except _AbortarTx as e:
+            _fs(sa, "POST", ":rollback", {"transaction": tx})
+            return e.resultado
+        if not writes:
+            _fs(sa, "POST", ":rollback", {"transaction": tx})
+            return resultado
+        status, _ = _fs(sa, "POST", ":commit",
+                        {"transaction": tx, "writes": writes})
+        if status == 200:
+            return resultado
+    raise RuntimeError("conflito de transacao")
+
+def _write_doc(caminho, campos, criar_apenas=False):
+    w = {"update": {"name": _nome_doc(caminho),
+                    "fields": _campos(campos)}}
+    if criar_apenas:
+        w["currentDocument"] = {"exists": False}
+    return w
+
+def _write_delete(caminho):
+    return {"delete": _nome_doc(caminho)}
+
+def _carimbo(agora):
+    return datetime.fromtimestamp(
+        agora, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def _write_tx(tx_id, uid, tipo, origem, agora, gratis_delta=0,
+              paga_delta=0, xp_delta=0, **extra):
+    """Write create-only de transacoes/{tx_id} (historico)."""
+    campos = {"uid": uid, "tipo": tipo, "origem": origem,
+              "gratis_delta": int(gratis_delta),
+              "paga_delta": int(paga_delta),
+              "xp_delta": int(xp_delta)}
+    campos.update(extra)
+    campos_firestore = _campos(campos)
+    campos_firestore["criado_em"] = {"timestampValue": _carimbo(agora)}
+    return {"update": {"name": _nome_doc(f"transacoes/{tx_id}"),
+                       "fields": campos_firestore},
+            "currentDocument": {"exists": False}}
+
+def _id_deterministico(*partes):
+    return hashlib.sha256(
+        ":".join(str(p) for p in partes).encode()).hexdigest()[:40]
+
+def _carteira_base(carteira):
+    nova = {"gratis": 0, "paga": 0, "xp": 0, "dia": "",
+            "bot_hoje": 0, "online_hoje": 0, "ultimo_bot_em": 0,
+            "versao": 1}
+    if carteira:
+        nova.update({k: v for k, v in carteira.items()
+                     if k != "atualizado_em"})
+    for k in ("gratis", "paga", "xp"):
+        nova[k] = int(nova.get(k) or 0)
+    return nova
+
+def _write_carteira(uid, nova, agora):
+    campos = _campos({k: v for k, v in nova.items()
+                      if k != "atualizado_em"})
+    campos["atualizado_em"] = {"timestampValue": _carimbo(agora)}
+    return {"update": {"name": _nome_doc(f"carteiras/{uid}"),
+                       "fields": campos}}
+
+def _skin_info(skin_id):
+    """{nome,peca,raridade,pack} de skin concedivel ou None.
+    Catalogo da loja + pool do gacha; padrao nao e concedivel."""
+    if skin_id in {f"padrao_{p}" for p in PECAS}:
+        return None
+    item = _itens_catalogo_loja().get(skin_id)
+    if item:
+        return {"nome": item["nome"], "peca": item["peca"],
+                "raridade": item["raridade"], "pack": item["pack"]}
+    for entrada in GACHA_POOL:
+        if entrada["skin_id"] == skin_id:
+            return {"nome": entrada.get("nome", skin_id),
+                    "peca": entrada["peca"],
+                    "raridade": normalizar_raridade(
+                        entrada.get("raridade")) or "normal",
+                    "pack": entrada.get("pack", "")}
+    return None
+
+def _write_conceder_skin(uid, skin_id, agora):
+    info = _skin_info(skin_id)
+    campos = _campos({"skin_id": skin_id, "raridade": info["raridade"],
+                      "peca": info["peca"], "pack": info["pack"],
+                      "equipada": False})
+    campos["obtida_em"] = {"timestampValue": _carimbo(agora)}
+    return {"update": {"name": _nome_doc(
+                f"inventarios/{uid}/skins/{skin_id}"),
+                "fields": campos},
+            "currentDocument": {"exists": False}}
+
+def _perfil_registrado(sa, uid, reserva=None):
+    """{nome,genero,provedor} de perfis/{uid}; reserva = estado da
+    conexao ({nome,genero,provedor}) quando o perfil nao existe."""
+    perfil = _ler_doc(sa, f"perfis/{uid}") or {}
+    reserva = reserva or {}
+    nome = perfil.get("nome_exibicao") or reserva.get("nome") or "Jogador"
+    genero = perfil.get("genero") or reserva.get("genero") or "M"
+    return {"nome": nome,
+            "genero": "F" if str(genero).upper() == "F" else "M",
+            "provedor": perfil.get("provedor")
+                        or reserva.get("provedor") or ""}
+
+def _resolver_nick(sa, nome):
+    """(uid, nome_exibicao, genero) por nomes/{minusculo} ou None."""
+    nome = str(nome or "").strip()
+    if not NOME_RE.match(nome):
+        return None
+    doc = _ler_doc(sa, f"nomes/{nome.lower()}")
+    if not doc or not doc.get("uid"):
+        return None
+    return (doc["uid"], doc.get("nome_exibicao", nome),
+            "F" if str(doc.get("genero", "M")).upper() == "F" else "M")
+
+# --- Banimento ---
+def verificar_banimento(uid):
+    """Doc de banimento ATIVO ou None. Temporario expirado = None
+    (liberado). Sem service account nao da pra saber: None (as
+    acoes sistema/dev respondem backend_nao_configurado mesmo
+    assim; sala comum anonima continua como antes). Erro de rede
+    tambem vira None aqui — quem chama em fluxo de economia ja
+    falha fechado no backend; banimento e checado de novo em cada
+    acao sistema."""
+    if not uid:
+        return None
+    sa = _service_account()
+    if sa is None:
+        return None
+    try:
+        doc = _ler_doc(sa, f"banimentos/{uid}")
+    except Exception as e:
+        print("verificar_banimento falhou:", type(e).__name__, e)
+        return None
+    if not doc:
+        return None
+    if doc.get("tipo") == "temporario" \
+            and int(doc.get("ate") or 0) <= int(time.time()):
+        return None
+    return doc
+
+def mensagem_banimento(ban):
+    if not ban:
+        return ""
+    texto = "Conta banida"
+    if ban.get("tipo") == "temporario" and ban.get("ate"):
+        quando = datetime.fromtimestamp(
+            int(ban["ate"]), timezone(timedelta(hours=-3)))
+        texto += f" até {quando.strftime('%d/%m/%Y %H:%M')} (BRT)"
+    else:
+        texto += " permanentemente"
+    if ban.get("motivo"):
+        texto += f". Motivo: {ban['motivo']}"
+    return texto + "."
+
+# --- Presenca / push ---
+def _registrar_presenca(ws, estado, uid):
+    presenca.setdefault(uid, set()).add(ws)
+    estado["presenca"] = True
+
+def _remover_presenca(ws, estado):
+    uid = estado.get("uid")
+    if uid and uid in presenca:
+        presenca[uid].discard(ws)
+        if not presenca[uid]:
+            del presenca[uid]
+    estado["presenca"] = False
+
+def _online(uid):
+    return bool(presenca.get(uid))
+
+async def _push_uid(uid, dados):
+    for ws in list(presenca.get(uid, ())):
+        await enviar(ws, dados)
+
+async def _despachar_pushes(pushes):
+    for tipo_alvo, alvo, dados in pushes or []:
+        if tipo_alvo == "uid":
+            await _push_uid(alvo, dados)
+        else:
+            await enviar(alvo, dados)
+
+async def _cancelar_convites_do_uid(uid):
+    """Desconectou (sem presenca restante): convites pendentes do
+    uid caem e o outro lado e avisado."""
+    if not uid or presenca.get(uid):
+        return
+    for convite_id, convite in list(convites.items()):
+        if uid not in (convite["de_uid"], convite["para_uid"]):
+            continue
+        del convites[convite_id]
+        outro = convite["para_uid"] if uid == convite["de_uid"] \
+            else convite["de_uid"]
+        outro_nome = convite["de_nome"] if uid == convite["de_uid"] \
+            else convite["para_nome"]
+        await _push_uid(outro, {
+            "tipo": "amigo_convite_recusado", "para_nome": outro_nome,
+            "convite_id": convite_id, "motivo": "cancelado"})
+
+# --- Eventos ---
+CATEGORIAS_EVENTOS = [
+    {"id": "base", "nome": "Jogo Base"},
+    {"id": "natal", "nome": "Natal"},
+    {"id": "novidades", "nome": "Novidades"},
+    {"id": "parcerias", "nome": "Parcerias"},
+]
+# Recompensa: gratis/xp/skins. Skin ja possuida na coleta vira
+# compensacao_gratis_por_skin (natal: 250 por skin ja possuida —
+# quem tem as duas recebe 500 gratis, quem tem uma recebe a outra
+# + 250, quem nao tem nenhuma recebe as duas skins).
+EVENTOS = [
+    {"id": "bot_facil_3", "categoria": "base",
+     "nome": "Aquecendo as peças",
+     "descricao": "Vença o bot no fácil 3 vezes.",
+     "meta": 3, "ativo": True,
+     "recompensa": {"gratis": 300, "xp": 0, "skins": []}},
+    {"id": "afogar_rei", "categoria": "base",
+     "nome": "Rei sem saída",
+     "descricao": "Afogue o rei inimigo (empate por rei afogado) 1 vez.",
+     "meta": 1, "ativo": True,
+     "recompensa": {"gratis": 0, "xp": 500, "skins": []}},
+    {"id": "natal_bot_medio_10", "categoria": "natal",
+     "nome": "Espírito de Natal",
+     "descricao": "Vença o bot no médio 10 vezes e ganhe a Dama e o Rei de Natal.",
+     "meta": 10, "ativo": True,
+     "recompensa": {"gratis": 0, "xp": 0,
+                    "skins": ["natal_dama", "natal_rei"],
+                    "compensacao_gratis_por_skin": 250}},
+]
+_EVENTOS_POR_ID = {e["id"]: e for e in EVENTOS}
+
+def _dados_eventos(progresso):
+    """Catalogo completo (categorias todas; cliente decide esconder
+    categoria sem evento ativo). progresso None = catalogo publico
+    sem progresso (sem login/backend)."""
+    eventos = []
+    for evento in EVENTOS:
+        if progresso is None:
+            prog, coletado = None, False
+        else:
+            prog = int(progresso.get(
+                f"evento_{evento['id']}_progresso") or 0)
+            coletado = bool(progresso.get(
+                f"evento_{evento['id']}_coletado"))
+        eventos.append({
+            "id": evento["id"], "categoria": evento["categoria"],
+            "nome": evento["nome"], "descricao": evento["descricao"],
+            "meta": evento["meta"], "ativo": evento["ativo"],
+            "progresso": prog, "coletado": coletado,
+            "coletavel": bool(progresso is not None and not coletado
+                              and prog >= evento["meta"]),
+            "recompensa": evento["recompensa"]})
+    return {"categorias": CATEGORIAS_EVENTOS, "eventos": eventos}
+
+def _incrementar_eventos(uid, partida_id, evento_ids):
+    """+1 em cada evento, idempotente por (uid, partida, evento):
+    transacao deterministica em transacoes/ trava a repeticao.
+    Progresso trava na meta. Sync; sem backend nao faz nada."""
+    sa = _service_account()
+    if sa is None or not uid or not evento_ids:
+        return False
+    agora = time.time()
+    def funcao(ler, listar, ler_bruto):
+        progresso = ler(f"progresso/{uid}") or {}
+        writes = []
+        novo = dict(progresso)
+        for evento_id in evento_ids:
+            evento = _EVENTOS_POR_ID.get(evento_id)
+            if not evento or not evento["ativo"]:
+                continue
+            tx_id = _id_deterministico(uid, "evento", partida_id,
+                                       evento_id)
+            if ler(f"transacoes/{tx_id}") is not None:
+                continue  # esta partida ja contou pra este evento
+            campo = f"evento_{evento_id}_progresso"
+            novo[campo] = min(evento["meta"],
+                              int(novo.get(campo) or 0) + 1)
+            writes.append(_write_tx(
+                tx_id, uid, "evento_progresso", "evento", agora,
+                partida_id=partida_id, evento_id=evento_id))
+        if not writes:
+            return False, []
+        novo["uid"] = uid
+        writes.append(_write_doc(f"progresso/{uid}", novo))
+        return True, writes
+    try:
+        return _executar_transacao(sa, funcao)
+    except Exception as e:
+        print("incrementar_eventos falhou:", type(e).__name__, e)
+        return False
+
+def registrar_eventos_bot(uid, partida_id, resultado, dificuldade,
+                          detalhe_resultado=""):
+    """Hook do relato de bot (so apos credito aceito: minimos,
+    teto e cooldown anti-farm ja valeram)."""
+    ids = []
+    if resultado == "vitoria" and dificuldade == "facil":
+        ids.append("bot_facil_3")
+    if resultado == "vitoria" and dificuldade == "medio":
+        ids.append("natal_bot_medio_10")
+    if resultado == "empate" and detalhe_resultado == "afogamento":
+        ids.append("afogar_rei")
+    return _incrementar_eventos(uid, partida_id, ids)
+
+def registrar_afogamento_online(uid, partida_id):
+    """Hook do lance online: quem moveu afogou o rei inimigo."""
+    return _incrementar_eventos(uid, partida_id, ["afogar_rei"])
+
+def _coletar_evento(sa, uid, evento_id):
+    evento = _EVENTOS_POR_ID.get(str(evento_id or ""))
+    if not evento:
+        return _sis(False, "nao_encontrado", "Evento nao encontrado.")
+    agora = time.time()
+    recompensa = evento["recompensa"]
+    def funcao(ler, listar, ler_bruto):
+        carteira = ler(f"carteiras/{uid}")
+        progresso = ler(f"progresso/{uid}") or {}
+        tx_id = _id_deterministico(uid, "evento_coleta", evento["id"])
+        if ler(f"transacoes/{tx_id}") is not None or progresso.get(
+                f"evento_{evento['id']}_coletado"):
+            raise _AbortarTx(_sis(False, "ja_coletado",
+                                  carteira=carteira_publica(carteira)))
+        prog = int(progresso.get(
+            f"evento_{evento['id']}_progresso") or 0)
+        if prog < evento["meta"]:
+            raise _AbortarTx(_sis(
+                False, "nao_concluido",
+                dados={"progresso": prog, "meta": evento["meta"]},
+                carteira=carteira_publica(carteira)))
+        inventario = listar(f"inventarios/{uid}/skins")
+        tem = {doc_id for doc_id, _ in inventario}
+        nova = _carteira_base(carteira)
+        gratis = int(recompensa.get("gratis") or 0)
+        xp = int(recompensa.get("xp") or 0)
+        concedidas, compensadas = [], []
+        writes = []
+        for skin_id in recompensa.get("skins", []):
+            if skin_id in tem:
+                compensadas.append(skin_id)
+                gratis += int(recompensa.get(
+                    "compensacao_gratis_por_skin") or 0)
+            elif _skin_info(skin_id):
+                concedidas.append(skin_id)
+                writes.append(_write_conceder_skin(uid, skin_id, agora))
+        nova["gratis"] += gratis
+        nova["xp"] += xp
+        novo_progresso = dict(progresso, uid=uid)
+        novo_progresso[f"evento_{evento['id']}_coletado"] = True
+        writes.append(_write_doc(f"progresso/{uid}", novo_progresso))
+        writes.append(_write_carteira(uid, nova, agora))
+        writes += _writes_padrao(
+            uid, [campos for _, campos in inventario], agora)
+        snapshot = _write_snapshot_ranqueada(
+            uid, ler_bruto(f"ranqueada/{uid}"), nova["xp"], agora)
+        if snapshot:
+            writes.append(snapshot)
+        writes.append(_write_tx(
+            tx_id, uid, "evento_coleta", "evento", agora,
+            gratis_delta=gratis, xp_delta=xp, evento_id=evento["id"],
+            skins_concedidas=",".join(concedidas),
+            skins_compensadas=",".join(compensadas)))
+        return _sis(True, dados={
+            "evento_id": evento["id"], "gratis_delta": gratis,
+            "xp_delta": xp, "skins_concedidas": concedidas,
+            "skins_compensadas": compensadas},
+            carteira=carteira_publica(nova)), writes
+    return _executar_transacao(sa, funcao)
+
+# --- Missoes: tempo diario (BRT) e recompensa por level ---
+MISSOES_TEMPO = [
+    {"id": "tempo_3", "meta_seg": 180, "recompensa_xp": 50},
+    {"id": "tempo_6", "meta_seg": 360, "recompensa_xp": 100},
+    {"id": "tempo_10", "meta_seg": 600, "recompensa_xp": 200},
+]
+HEARTBEAT_TETO_SEG = 90  # maximo acumulado por heartbeat
+
+def _dia_brt(agora):
+    return datetime.fromtimestamp(
+        agora, timezone(timedelta(hours=-3))).strftime("%Y-%m-%d")
+
+def _recompensa_nivel(nivel):
+    """(gratis, paga) do level N: 100 + 50*(N-1) gratis; a cada
+    10 levels tambem 1 paga (10, 20, ...)."""
+    return 100 + 50 * (int(nivel) - 1), 1 if int(nivel) % 10 == 0 else 0
+
+def _dados_missoes(progresso, carteira, agora):
+    progresso = progresso or {}
+    xp = int((carteira or {}).get("xp") or 0)
+    nivel = nivel_de_xp(xp)
+    dia = _dia_brt(agora)
+    tempo_hoje = int(progresso.get("tempo_seg") or 0) \
+        if progresso.get("tempo_dia") == dia else 0
+    tempo = []
+    for missao in MISSOES_TEMPO:
+        coletada = progresso.get(
+            f"missao_{missao['id']}_coletada_dia") == dia
+        tempo.append({
+            "id": missao["id"], "meta_seg": missao["meta_seg"],
+            "recompensa_xp": missao["recompensa_xp"],
+            "progresso_seg": min(tempo_hoje, missao["meta_seg"]),
+            "coletada": coletada,
+            "coletavel": not coletada
+                         and tempo_hoje >= missao["meta_seg"]})
+    # Janela de levels: todos os coletaveis nao coletados (ate 200,
+    # os menores primeiro) + vizinhanca do level atual.
+    coletaveis = [n for n in range(1, nivel + 1)
+                  if not progresso.get(f"nivel_{n}_coletado")]
+    janela = set(coletaveis[:200])
+    janela.update(range(max(1, nivel - 5),
+                        min(NIVEL_MAXIMO, nivel + 3) + 1))
+    niveis = []
+    for n in sorted(janela):
+        gratis, paga = _recompensa_nivel(n)
+        coletada = bool(progresso.get(f"nivel_{n}_coletado"))
+        niveis.append({"nivel": n, "gratis": gratis, "paga": paga,
+                       "coletada": coletada,
+                       "coletavel": not coletada and nivel >= n})
+    return {"nivel": nivel, "xp": xp, "tempo_hoje_seg": tempo_hoje,
+            "dia": dia, "tempo": tempo, "niveis": niveis}
+
+def _heartbeat(sa, uid, em_partida):
+    """Acumula tempo jogado do dia (BRT): entre heartbeats conta
+    min(elapsed, 90s) se o heartbeat anterior dizia em_partida."""
+    agora = time.time()
+    dia = _dia_brt(agora)
+    def funcao(ler, listar, ler_bruto):
+        progresso = dict(ler(f"progresso/{uid}") or {}, uid=uid)
+        tempo = int(progresso.get("tempo_seg") or 0) \
+            if progresso.get("tempo_dia") == dia else 0
+        anterior = int(progresso.get("heartbeat_em") or 0)
+        if anterior and progresso.get("heartbeat_em_partida"):
+            tempo += max(0, min(int(agora) - anterior,
+                                HEARTBEAT_TETO_SEG))
+        tempo = min(tempo, 86400)
+        progresso.update(tempo_dia=dia, tempo_seg=tempo,
+                         heartbeat_em=int(agora),
+                         heartbeat_em_partida=bool(em_partida))
+        return _sis(True, dados={"tempo_hoje_seg": tempo,
+                                 "dia": dia}), \
+            [_write_doc(f"progresso/{uid}", progresso)]
+    return _executar_transacao(sa, funcao)
+
+def _coletar_missao(sa, uid, missao_id):
+    missao_id = str(missao_id or "")
+    agora = time.time()
+    dia = _dia_brt(agora)
+    missao_tempo = next((m for m in MISSOES_TEMPO
+                         if m["id"] == missao_id), None)
+    nivel_alvo = None
+    m = re.match(r"^nivel_(\d{1,3})$", missao_id)
+    if m:
+        nivel_alvo = int(m.group(1))
+        if not 1 <= nivel_alvo <= NIVEL_MAXIMO:
+            nivel_alvo = None
+    if not missao_tempo and nivel_alvo is None:
+        return _sis(False, "nao_encontrado", "Missao nao encontrada.")
+    def funcao(ler, listar, ler_bruto):
+        carteira = ler(f"carteiras/{uid}")
+        progresso = dict(ler(f"progresso/{uid}") or {}, uid=uid)
+        nova = _carteira_base(carteira)
+        gratis = paga = xp = 0
+        if missao_tempo:
+            tx_id = _id_deterministico(uid, "missao", missao_id, dia)
+            if ler(f"transacoes/{tx_id}") is not None or progresso.get(
+                    f"missao_{missao_id}_coletada_dia") == dia:
+                raise _AbortarTx(_sis(
+                    False, "ja_coletada",
+                    carteira=carteira_publica(carteira)))
+            tempo = int(progresso.get("tempo_seg") or 0) \
+                if progresso.get("tempo_dia") == dia else 0
+            if tempo < missao_tempo["meta_seg"]:
+                raise _AbortarTx(_sis(
+                    False, "nao_concluido",
+                    dados={"progresso_seg": tempo,
+                           "meta_seg": missao_tempo["meta_seg"]},
+                    carteira=carteira_publica(carteira)))
+            xp = missao_tempo["recompensa_xp"]
+            progresso[f"missao_{missao_id}_coletada_dia"] = dia
+        else:
+            tx_id = _id_deterministico(uid, "missao", missao_id)
+            if ler(f"transacoes/{tx_id}") is not None or progresso.get(
+                    f"nivel_{nivel_alvo}_coletado"):
+                raise _AbortarTx(_sis(
+                    False, "ja_coletada",
+                    carteira=carteira_publica(carteira)))
+            if nivel_de_xp(nova["xp"]) < nivel_alvo:
+                raise _AbortarTx(_sis(
+                    False, "nao_concluido",
+                    dados={"nivel": nivel_de_xp(nova["xp"]),
+                           "nivel_alvo": nivel_alvo},
+                    carteira=carteira_publica(carteira)))
+            gratis, paga = _recompensa_nivel(nivel_alvo)
+            progresso[f"nivel_{nivel_alvo}_coletado"] = True
+        nova["gratis"] += gratis
+        nova["paga"] += paga
+        nova["xp"] += xp
+        writes = [_write_doc(f"progresso/{uid}", progresso),
+                  _write_carteira(uid, nova, agora),
+                  _write_tx(tx_id, uid, "missao_coleta", "missao",
+                            agora, gratis_delta=gratis,
+                            paga_delta=paga, xp_delta=xp,
+                            missao_id=missao_id)]
+        snapshot = _write_snapshot_ranqueada(
+            uid, ler_bruto(f"ranqueada/{uid}"), nova["xp"], agora)
+        if snapshot:
+            writes.append(snapshot)
+        return _sis(True, dados={
+            "missao_id": missao_id, "gratis_delta": gratis,
+            "paga_delta": paga, "xp_delta": xp},
+            carteira=carteira_publica(nova)), writes
+    return _executar_transacao(sa, funcao)
+
+
+# --- Gacha ---
+# Preco por giro: 100 gratis OU 10 paga (debita so a moeda
+# escolhida, sem conversao). Pesos por raridade renormalizados
+# entre as raridades presentes no pool; dentro da raridade, as
+# skins dividem o peso igualmente. Duplicata vira compensacao em
+# gratis pela raridade. Pool = GACHA_POOL explicito + skins
+# nao-padrao ativas do catalogo da loja que nao estejam listadas
+# (skin nova na loja entra no gacha sem mexer aqui; pra tirar do
+# gacha mantendo na loja, listar com "ativo": False).
+GACHA_PRECO_GRATIS = 100
+GACHA_PRECO_PAGA = 10
+GACHA_PESOS_RARIDADE = {"normal": 50, "verde": 25, "azul": 15,
+                        "roxo": 6, "dourado": 3, "vermelho": 1}
+GACHA_COMPENSACAO = {"normal": 25, "verde": 50, "azul": 100,
+                     "roxo": 200, "dourado": 250, "vermelho": 500}
+GACHA_POOL = [
+    {"skin_id": "natal_dama", "nome": "Dama de Natal",
+     "peca": "dama", "raridade": "dourado", "pack": "natal",
+     "ativo": True},
+    {"skin_id": "natal_rei", "nome": "Rei de Natal",
+     "peca": "rei", "raridade": "dourado", "pack": "natal",
+     "ativo": True},
+]
+GIRO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+def _pool_gacha():
+    """[{skin_id,nome,peca,raridade,pack,chance_pct}] com chance
+    renormalizada (soma 100 entre as skins do pool)."""
+    pool = {}
+    catalogo = _itens_catalogo_loja()
+    for entrada in GACHA_POOL:
+        if entrada.get("ativo", True) is not True:
+            continue
+        sid = entrada["skin_id"]
+        item = catalogo.get(sid, {})
+        pool[sid] = {
+            "skin_id": sid,
+            "nome": item.get("nome") or entrada.get("nome", sid),
+            "peca": item.get("peca") or entrada["peca"],
+            "raridade": normalizar_raridade(
+                entrada.get("raridade") or item.get("raridade"))
+                or "normal",
+            "pack": item.get("pack") or entrada.get("pack", "")}
+    listadas = {e["skin_id"] for e in GACHA_POOL}
+    for sid, item in catalogo.items():
+        if sid not in listadas and item.get("ativo") is True:
+            pool[sid] = {"skin_id": sid, "nome": item["nome"],
+                         "peca": item["peca"],
+                         "raridade": item["raridade"],
+                         "pack": item["pack"]}
+    por_raridade = {}
+    for entrada in pool.values():
+        por_raridade.setdefault(entrada["raridade"], []).append(entrada)
+    peso_total = sum(GACHA_PESOS_RARIDADE.get(r, 0)
+                     for r in por_raridade)
+    saida = []
+    for raridade, entradas in por_raridade.items():
+        peso = GACHA_PESOS_RARIDADE.get(raridade, 0)
+        chance = (100.0 * peso / peso_total / len(entradas)) \
+            if peso_total else 0.0
+        for entrada in entradas:
+            saida.append(dict(entrada, chance_pct=round(chance, 2)))
+    saida.sort(key=lambda e: (RARIDADES.index(e["raridade"]),
+                              e["skin_id"]))
+    return saida
+
+def _dados_gacha_info():
+    return {"preco_gratis": GACHA_PRECO_GRATIS,
+            "preco_paga": GACHA_PRECO_PAGA,
+            "pool": _pool_gacha(),
+            "compensacao": dict(GACHA_COMPENSACAO)}
+
+def _sortear_gacha(pool):
+    """Sorteio no servidor com secrets, proporcional a chance."""
+    total = sum(int(round(e["chance_pct"] * 100)) for e in pool)
+    if total <= 0:
+        return None
+    sorteio = secrets.randbelow(total)
+    acumulado = 0
+    for entrada in pool:
+        acumulado += int(round(entrada["chance_pct"] * 100))
+        if sorteio < acumulado:
+            return entrada
+    return pool[-1]
+
+def _girar_gacha(sa, uid, moeda, giro_id):
+    """giro_id idempotente: repetir o mesmo giro_id devolve o
+    mesmo resultado (guardado na transacao) sem debitar de novo.
+    Saldo insuficiente nao grava nada — o mesmo giro_id pode ser
+    tentado de novo depois de recarregar."""
+    if moeda not in ("gratis", "paga"):
+        return _sis(False, "moeda_invalida")
+    if not GIRO_ID_RE.match(str(giro_id or "")):
+        return _sis(False, "dados_invalidos",
+                    "giro_id invalido (8-64 caracteres).")
+    pool = _pool_gacha()
+    if not pool:
+        return _sis(False, "backend_indisponivel",
+                    "Gacha sem skins no pool agora.")
+    preco = GACHA_PRECO_GRATIS if moeda == "gratis" else GACHA_PRECO_PAGA
+    agora = time.time()
+    def funcao(ler, listar, ler_bruto):
+        carteira = ler(f"carteiras/{uid}")
+        tx_id = _id_deterministico(uid, "gacha", giro_id)
+        tx = ler(f"transacoes/{tx_id}")
+        if tx is not None and tx.get("resultado_json"):
+            dados = json.loads(tx["resultado_json"])
+            dados["repetido"] = True
+            return _sis(True, dados=dados,
+                        carteira=carteira_publica(carteira)), []
+        nova = _carteira_base(carteira)
+        if nova[moeda] < preco:
+            raise _AbortarTx(_sis(
+                False, "saldo_insuficiente",
+                dados={"moeda": moeda, "preco": preco},
+                carteira=carteira_publica(carteira)))
+        entrada = _sortear_gacha(pool)
+        inventario = listar(f"inventarios/{uid}/skins")
+        tem = {doc_id for doc_id, _ in inventario}
+        duplicata = entrada["skin_id"] in tem
+        compensacao = GACHA_COMPENSACAO.get(
+            entrada["raridade"], 0) if duplicata else 0
+        nova[moeda] -= preco
+        nova["gratis"] += compensacao
+        dados = {"giro_id": giro_id, "moeda": moeda, "custo": preco,
+                 "skin_id": entrada["skin_id"], "nome": entrada["nome"],
+                 "peca": entrada["peca"],
+                 "raridade": entrada["raridade"],
+                 "duplicata": duplicata,
+                 "compensacao_gratis": compensacao,
+                 "repetido": False}
+        writes = [_write_carteira(uid, nova, agora),
+                  _write_tx(tx_id, uid, "gacha_giro", "gacha", agora,
+                            gratis_delta=compensacao
+                            - (preco if moeda == "gratis" else 0),
+                            paga_delta=-(preco if moeda == "paga"
+                                         else 0),
+                            skin_id=entrada["skin_id"],
+                            giro_id=giro_id, moeda=moeda,
+                            resultado_json=json.dumps(dados))]
+        if not duplicata:
+            writes.append(_write_conceder_skin(
+                uid, entrada["skin_id"], agora))
+        writes += _writes_padrao(
+            uid, [campos for _, campos in inventario], agora)
+        return _sis(True, dados=dados,
+                    carteira=carteira_publica(nova)), writes
+    return _executar_transacao(sa, funcao)
+
+# --- Amigos (pedidos/amizades no Firestore; convite em memoria) ---
+def _dados_amigos(sa, uid):
+    amigos = []
+    for outro_uid, campos in _listar_docs(sa, f"amizades/{uid}/amigos"):
+        amigos.append({"nome": campos.get("nome", ""),
+                       "genero": campos.get("genero", "M"),
+                       "online": _online(outro_uid),
+                       "desde": int(campos.get("desde") or 0)})
+    recebidos, enviados = [], []
+    for _outro_uid, campos in _listar_docs(sa, f"pedidos/{uid}/itens"):
+        item = {"nome": campos.get("nome", ""),
+                "genero": campos.get("genero", "M"),
+                "criado_em": int(campos.get("criado_em") or 0)}
+        if campos.get("direcao") == "recebida":
+            recebidos.append(item)
+        else:
+            enviados.append(item)
+    amigos.sort(key=lambda a: a["nome"].lower())
+    return {"amigos": amigos, "pedidos_recebidos": recebidos,
+            "pedidos_enviados": enviados}
+
+def _writes_amizade(uid, outro_uid, meu_perfil, outro_nome,
+                    outro_genero, agora):
+    """Os dois lados da amizade + apaga os pedidos dos dois lados."""
+    return [
+        _write_doc(f"amizades/{uid}/amigos/{outro_uid}",
+                   {"nome": outro_nome, "genero": outro_genero,
+                    "desde": int(agora)}),
+        _write_doc(f"amizades/{outro_uid}/amigos/{uid}",
+                   {"nome": meu_perfil["nome"],
+                    "genero": meu_perfil["genero"],
+                    "desde": int(agora)}),
+        _write_delete(f"pedidos/{uid}/itens/{outro_uid}"),
+        _write_delete(f"pedidos/{outro_uid}/itens/{uid}")]
+
+def _amigo_pedir(sa, uid, meu_perfil, nome_alvo):
+    alvo = _resolver_nick(sa, nome_alvo)
+    if not alvo:
+        return _sis(False, "nao_encontrado",
+                    "Jogador nao encontrado com esse nome.")
+    outro_uid, outro_nome, outro_genero = alvo
+    if outro_uid == uid:
+        return _sis(False, "auto_pedido")
+    agora = time.time()
+    def funcao(ler, listar, ler_bruto):
+        if ler(f"amizades/{uid}/amigos/{outro_uid}") is not None:
+            raise _AbortarTx(_sis(False, "ja_amigos"))
+        meu_pedido = ler(f"pedidos/{uid}/itens/{outro_uid}")
+        if meu_pedido is not None:
+            if meu_pedido.get("direcao") == "recebida":
+                # Pedido inverso pendente: pedir de volta = aceitar.
+                return _sis(True, dados={
+                    "nome": outro_nome, "aceito_automatico": True}), \
+                    _writes_amizade(uid, outro_uid, meu_perfil,
+                                    outro_nome, outro_genero, agora)
+            raise _AbortarTx(_sis(False, "ja_pedido"))
+        writes = [
+            _write_doc(f"pedidos/{uid}/itens/{outro_uid}",
+                       {"direcao": "enviada", "nome": outro_nome,
+                        "genero": outro_genero,
+                        "criado_em": int(agora)}),
+            _write_doc(f"pedidos/{outro_uid}/itens/{uid}",
+                       {"direcao": "recebida",
+                        "nome": meu_perfil["nome"],
+                        "genero": meu_perfil["genero"],
+                        "criado_em": int(agora)})]
+        return _sis(True, dados={"nome": outro_nome,
+                                 "aceito_automatico": False},
+                    pushes=[("uid", outro_uid, {
+                        "tipo": "amigo_pedido",
+                        "de_nome": meu_perfil["nome"]})]), writes
+    return _executar_transacao(sa, funcao)
+
+def _amigo_responder(sa, uid, meu_perfil, nome_alvo, aceitar):
+    alvo = _resolver_nick(sa, nome_alvo)
+    if not alvo:
+        return _sis(False, "nao_encontrado",
+                    "Jogador nao encontrado com esse nome.")
+    outro_uid, outro_nome, outro_genero = alvo
+    agora = time.time()
+    def funcao(ler, listar, ler_bruto):
+        pedido = ler(f"pedidos/{uid}/itens/{outro_uid}")
+        if pedido is None or pedido.get("direcao") != "recebida":
+            raise _AbortarTx(_sis(False, "pedido_inexistente"))
+        if aceitar:
+            return _sis(True, dados={"nome": outro_nome,
+                                     "aceito": True}), \
+                _writes_amizade(uid, outro_uid, meu_perfil,
+                                outro_nome, outro_genero, agora)
+        writes = [_write_delete(f"pedidos/{uid}/itens/{outro_uid}"),
+                  _write_delete(f"pedidos/{outro_uid}/itens/{uid}")]
+        return _sis(True, dados={"nome": outro_nome,
+                                 "aceito": False}), writes
+    return _executar_transacao(sa, funcao)
+
+def _amigo_remover(sa, uid, nome_alvo):
+    alvo = _resolver_nick(sa, nome_alvo)
+    if not alvo:
+        return _sis(False, "nao_encontrado",
+                    "Jogador nao encontrado com esse nome.")
+    outro_uid, outro_nome, _genero = alvo
+    def funcao(ler, listar, ler_bruto):
+        if ler(f"amizades/{uid}/amigos/{outro_uid}") is None:
+            raise _AbortarTx(_sis(False, "nao_e_amigo",
+                                  "Voces nao sao amigos."))
+        writes = [
+            _write_delete(f"amizades/{uid}/amigos/{outro_uid}"),
+            _write_delete(f"amizades/{outro_uid}/amigos/{uid}"),
+            _write_delete(f"pedidos/{uid}/itens/{outro_uid}"),
+            _write_delete(f"pedidos/{outro_uid}/itens/{uid}")]
+        return _sis(True, dados={"nome": outro_nome}), writes
+    return _executar_transacao(sa, funcao)
+
+# --- Correio (Email + Sistema; individual + broadcast global) ---
+CORREIO_VALIDADE_SEG = 30 * 86400
+CORREIO_LISTA_MAX = 50
+
+def _anexos_publicos(anexos):
+    anexos = anexos if isinstance(anexos, dict) else {}
+    return {"gratis": int(anexos.get("gratis") or 0),
+            "paga": int(anexos.get("paga") or 0),
+            "xp": int(anexos.get("xp") or 0),
+            "skins": [str(s) for s in anexos.get("skins") or []]}
+
+def _tem_anexo(anexos):
+    return bool(anexos["gratis"] or anexos["paga"] or anexos["xp"]
+                or anexos["skins"])
+
+def _item_correio_publico(item_id, campos, estado=None, global_=False):
+    anexos = _anexos_publicos(campos.get("anexos"))
+    estado = estado or {}
+    return {"id": item_id,
+            "categoria": campos.get("categoria", "sistema"),
+            "titulo": campos.get("titulo", ""),
+            "texto": campos.get("texto", ""),
+            "anexos": anexos,
+            "criado_em": int(campos.get("criado_em") or 0),
+            "expira_em": int(campos.get("expira_em") or 0),
+            "lido": bool(estado.get("lido", campos.get("lido"))),
+            "coletado": bool(estado.get("coletado",
+                                         campos.get("coletado"))),
+            "tem_anexo": _tem_anexo(anexos),
+            "global": bool(global_)}
+
+def _listar_correio(sa, uid, agora=None):
+    """(itens publicos ordenados desc, nao_lidos). Expirados e
+    excluidos somem; lista corta em CORREIO_LISTA_MAX, nao_lidos
+    conta todos os vigentes."""
+    agora = agora or time.time()
+    itens = []
+    for item_id, campos in _listar_docs(sa, f"correio/{uid}/itens"):
+        if int(campos.get("expira_em") or 0) <= agora:
+            continue
+        itens.append(_item_correio_publico(item_id, campos))
+    estados = dict(_listar_docs(sa, f"correio_estado/{uid}/itens"))
+    for item_id, campos in _listar_docs(sa, "correio_global"):
+        if int(campos.get("expira_em") or 0) <= agora:
+            continue
+        estado = estados.get(item_id) or {}
+        if estado.get("excluido"):
+            continue
+        itens.append(_item_correio_publico(
+            item_id, campos, estado, global_=True))
+    itens.sort(key=lambda i: i["criado_em"], reverse=True)
+    nao_lidos = sum(1 for i in itens if not i["lido"])
+    return itens[:CORREIO_LISTA_MAX], nao_lidos
+
+def _contar_nao_lidos(sa, uid):
+    try:
+        return _listar_correio(sa, uid)[1]
+    except Exception:
+        return 1
+
+def _creditar_anexos(uid, nova, anexos, tem_skins, agora):
+    """Aplica anexos na carteira (dict mutado) e devolve
+    (writes de skins concedidas, skins concedidas). Skin ja
+    possuida no anexo nao concede nem compensa (documentado)."""
+    nova["gratis"] += anexos["gratis"]
+    nova["paga"] += anexos["paga"]
+    nova["xp"] += anexos["xp"]
+    writes, concedidas = [], []
+    for skin_id in anexos["skins"]:
+        if skin_id not in tem_skins and _skin_info(skin_id):
+            concedidas.append(skin_id)
+            writes.append(_write_conceder_skin(uid, skin_id, agora))
+    return writes, concedidas
+
+def _correio_coletar(sa, uid, item_id):
+    item_id = str(item_id or "")[:64]
+    if not item_id:
+        return _sis(False, "dados_invalidos")
+    agora = time.time()
+    def funcao(ler, listar, ler_bruto):
+        individual = ler(f"correio/{uid}/itens/{item_id}")
+        global_doc = None
+        estado = None
+        if individual is None:
+            global_doc = ler(f"correio_global/{item_id}")
+            estado = ler(f"correio_estado/{uid}/itens/{item_id}") or {}
+            if global_doc is None or estado.get("excluido"):
+                raise _AbortarTx(_sis(False, "nao_encontrado",
+                                      "Correio nao encontrado."))
+        campos = individual if individual is not None else global_doc
+        carteira = ler(f"carteiras/{uid}")
+        if int(campos.get("expira_em") or 0) <= agora:
+            raise _AbortarTx(_sis(False, "expirado",
+                                  carteira=carteira_publica(carteira)))
+        coletado = bool(campos.get("coletado")) if individual \
+            is not None else bool(estado.get("coletado"))
+        tx_id = _id_deterministico(uid, "correio", item_id)
+        if coletado or ler(f"transacoes/{tx_id}") is not None:
+            raise _AbortarTx(_sis(False, "ja_coletado",
+                                  carteira=carteira_publica(carteira)))
+        anexos = _anexos_publicos(campos.get("anexos"))
+        inventario = listar(f"inventarios/{uid}/skins")
+        tem = {doc_id for doc_id, _ in inventario}
+        nova = _carteira_base(carteira)
+        writes_skins, concedidas = _creditar_anexos(
+            uid, nova, anexos, tem, agora)
+        writes = list(writes_skins)
+        if individual is not None:
+            writes.append(_write_doc(
+                f"correio/{uid}/itens/{item_id}",
+                dict(campos, lido=True, coletado=True)))
+        else:
+            writes.append(_write_doc(
+                f"correio_estado/{uid}/itens/{item_id}",
+                dict(estado, lido=True, coletado=True,
+                     excluido=False)))
+        writes.append(_write_carteira(uid, nova, agora))
+        writes += _writes_padrao(
+            uid, [c for _, c in inventario], agora)
+        snapshot = _write_snapshot_ranqueada(
+            uid, ler_bruto(f"ranqueada/{uid}"), nova["xp"], agora)
+        if snapshot:
+            writes.append(snapshot)
+        writes.append(_write_tx(
+            tx_id, uid, "correio_coleta", "correio", agora,
+            gratis_delta=anexos["gratis"], paga_delta=anexos["paga"],
+            xp_delta=anexos["xp"], correio_id=item_id,
+            skins_concedidas=",".join(concedidas)))
+        return _sis(True, dados={
+            "id": item_id, "anexos": anexos,
+            "skins_concedidas": concedidas},
+            carteira=carteira_publica(nova)), writes
+    return _executar_transacao(sa, funcao)
+
+def _correio_coletar_tudo(sa, uid):
+    """Lote razoavel: ate CORREIO_LISTA_MAX itens vigentes com
+    anexo nao coletado, tudo numa transacao so."""
+    agora = time.time()
+    itens, _ = _listar_correio(sa, uid, agora)
+    alvos = [i for i in itens if i["tem_anexo"] and not i["coletado"]]
+    if not alvos:
+        carteira = _ler_doc(sa, f"carteiras/{uid}")
+        return _sis(True, dados={"coletados": 0, "gratis_delta": 0,
+                                 "paga_delta": 0, "xp_delta": 0,
+                                 "skins_concedidas": []},
+                    carteira=carteira_publica(carteira))
+    def funcao(ler, listar, ler_bruto):
+        carteira = ler(f"carteiras/{uid}")
+        inventario = listar(f"inventarios/{uid}/skins")
+        tem = {doc_id for doc_id, _ in inventario}
+        nova = _carteira_base(carteira)
+        writes, concedidas = [], []
+        total = {"gratis": 0, "paga": 0, "xp": 0}
+        coletados = 0
+        for alvo in alvos:
+            item_id = alvo["id"]
+            tx_id = _id_deterministico(uid, "correio", item_id)
+            if ler(f"transacoes/{tx_id}") is not None:
+                continue
+            if alvo["global"]:
+                campos = ler(f"correio_global/{item_id}")
+                estado = ler(
+                    f"correio_estado/{uid}/itens/{item_id}") or {}
+                if campos is None or estado.get("excluido") \
+                        or estado.get("coletado"):
+                    continue
+                writes.append(_write_doc(
+                    f"correio_estado/{uid}/itens/{item_id}",
+                    dict(estado, lido=True, coletado=True,
+                         excluido=False)))
+            else:
+                campos = ler(f"correio/{uid}/itens/{item_id}")
+                if campos is None or campos.get("coletado"):
+                    continue
+                writes.append(_write_doc(
+                    f"correio/{uid}/itens/{item_id}",
+                    dict(campos, lido=True, coletado=True)))
+            if int(campos.get("expira_em") or 0) <= agora:
+                writes.pop()
+                continue
+            anexos = _anexos_publicos(campos.get("anexos"))
+            w_skins, novas_skins = _creditar_anexos(
+                uid, nova, anexos, tem, agora)
+            tem.update(novas_skins)
+            concedidas += novas_skins
+            writes += w_skins
+            for k in total:
+                total[k] += anexos[k]
+            writes.append(_write_tx(
+                tx_id, uid, "correio_coleta", "correio", agora,
+                gratis_delta=anexos["gratis"],
+                paga_delta=anexos["paga"], xp_delta=anexos["xp"],
+                correio_id=item_id,
+                skins_concedidas=",".join(novas_skins)))
+            coletados += 1
+        if not coletados:
+            return _sis(True, dados={
+                "coletados": 0, "gratis_delta": 0, "paga_delta": 0,
+                "xp_delta": 0, "skins_concedidas": []},
+                carteira=carteira_publica(carteira)), []
+        writes.append(_write_carteira(uid, nova, agora))
+        writes += _writes_padrao(
+            uid, [c for _, c in inventario], agora)
+        snapshot = _write_snapshot_ranqueada(
+            uid, ler_bruto(f"ranqueada/{uid}"), nova["xp"], agora)
+        if snapshot:
+            writes.append(snapshot)
+        return _sis(True, dados={
+            "coletados": coletados,
+            "gratis_delta": total["gratis"],
+            "paga_delta": total["paga"], "xp_delta": total["xp"],
+            "skins_concedidas": concedidas},
+            carteira=carteira_publica(nova)), writes
+    return _executar_transacao(sa, funcao)
+
+def _correio_ler_excluir(sa, uid, item_id, excluir):
+    """ler: marca lido. excluir: individual apaga o doc, global
+    marca excluido no estado (anexo nao coletado some junto — a
+    confirmacao e do cliente)."""
+    item_id = str(item_id or "")[:64]
+    if not item_id:
+        return _sis(False, "dados_invalidos")
+    def funcao(ler, listar, ler_bruto):
+        individual = ler(f"correio/{uid}/itens/{item_id}")
+        if individual is not None:
+            if excluir:
+                writes = [_write_delete(f"correio/{uid}/itens/{item_id}")]
+            else:
+                writes = [_write_doc(f"correio/{uid}/itens/{item_id}",
+                                     dict(individual, lido=True))]
+            return _sis(True, dados={"id": item_id}), writes
+        global_doc = ler(f"correio_global/{item_id}")
+        estado = ler(f"correio_estado/{uid}/itens/{item_id}") or {}
+        if global_doc is None or estado.get("excluido"):
+            raise _AbortarTx(_sis(False, "nao_encontrado",
+                                  "Correio nao encontrado."))
+        novo_estado = dict(estado, lido=True,
+                           excluido=bool(excluir))
+        return _sis(True, dados={"id": item_id}), [_write_doc(
+            f"correio_estado/{uid}/itens/{item_id}", novo_estado)]
+    return _executar_transacao(sa, funcao)
+
+
+# --- Despacho do protocolo sistema ---
+ACOES_PUBLICAS = ("gacha_info", "eventos")  # catalogo, sem progresso
+ACOES_CONVITE = ("amigo_convidar", "amigo_aceitar_convite",
+                 "amigo_recusar_convite", "amigo_cancelar_convite")
+CONVITE_VALIDADE_SEG = 60
+
+def _estado_conta(sa, uid, reserva):
+    perfil = _perfil_registrado(sa, uid, reserva)
+    carteira = _ler_doc(sa, f"carteiras/{uid}")
+    ranqueada = _ler_doc(sa, f"ranqueada/{uid}")
+    skins = [doc_id for doc_id, _ in
+             _listar_docs(sa, f"inventarios/{uid}/skins")]
+    xp = int((carteira or {}).get("xp") or 0)
+    patente = None
+    if ranqueada is not None:
+        patente = patente_de_pontos(
+            int(ranqueada.get("pontos") or 0), perfil["genero"])
+    dados = {"uid": uid, "nome": perfil["nome"],
+             "genero": perfil["genero"], "provedor": perfil["provedor"],
+             "nivel": nivel_de_xp(xp), "xp": xp, "patente": patente,
+             "skins": sorted(skins), "banido": False}
+    return _sis(True, dados=dados,
+                carteira=carteira_publica(carteira))
+
+def _checar_acesso(uid):
+    """Motivo de recusa geral (banido/backend) ou None. Sync."""
+    if _service_account() is None:
+        return "backend_nao_configurado"
+    if verificar_banimento(uid):
+        return "banido"
+    return None
+
+def _executar_sistema_sync(uid, reserva, acao, dados):
+    """Acoes sistema que so mexem no Firestore (thread). Convites
+    sao async (presenca/salas) e ficam fora daqui."""
+    sa = _service_account()
+    if sa is None:
+        if acao == "gacha_info":
+            return _sis(True, dados=_dados_gacha_info())
+        if acao == "eventos":
+            return _sis(True, dados=_dados_eventos(None))
+        return _sis(False, "backend_nao_configurado")
+    ban = verificar_banimento(uid)
+    if ban:
+        return _sis(False, "banido", mensagem_banimento(ban))
+    dados = dados if isinstance(dados, dict) else {}
+    try:
+        if acao == "estado_conta":
+            return _estado_conta(sa, uid, reserva)
+        if acao == "eventos":
+            progresso = _ler_doc(sa, f"progresso/{uid}") or {}
+            carteira = _ler_doc(sa, f"carteiras/{uid}")
+            return _sis(True, dados=_dados_eventos(progresso),
+                        carteira=carteira_publica(carteira))
+        if acao == "evento_coletar":
+            return _coletar_evento(sa, uid, dados.get("evento_id"))
+        if acao == "missoes":
+            progresso = _ler_doc(sa, f"progresso/{uid}") or {}
+            carteira = _ler_doc(sa, f"carteiras/{uid}")
+            return _sis(True, dados=_dados_missoes(
+                progresso, carteira, time.time()),
+                carteira=carteira_publica(carteira))
+        if acao == "missao_coletar":
+            return _coletar_missao(sa, uid, dados.get("missao_id"))
+        if acao == "heartbeat":
+            return _heartbeat(sa, uid, dados.get("em_partida") is True)
+        if acao == "gacha_info":
+            return _sis(True, dados=_dados_gacha_info())
+        if acao == "gacha_girar":
+            return _girar_gacha(sa, uid, str(dados.get("moeda", "")),
+                                str(dados.get("giro_id", "")))
+        if acao == "amigos":
+            return _sis(True, dados=_dados_amigos(sa, uid))
+        if acao in ("amigo_pedir", "amigo_responder", "amigo_remover"):
+            perfil = _perfil_registrado(sa, uid, reserva)
+            if acao == "amigo_pedir":
+                return _amigo_pedir(sa, uid, perfil, dados.get("nome"))
+            if acao == "amigo_responder":
+                return _amigo_responder(
+                    sa, uid, perfil, dados.get("nome"),
+                    dados.get("aceitar") is True)
+            return _amigo_remover(sa, uid, dados.get("nome"))
+        if acao == "correio":
+            itens, nao_lidos = _listar_correio(sa, uid)
+            return _sis(True, dados={"itens": itens,
+                                     "nao_lidos": nao_lidos})
+        if acao == "correio_coletar":
+            return _correio_coletar(sa, uid, dados.get("id"))
+        if acao == "correio_coletar_tudo":
+            return _correio_coletar_tudo(sa, uid)
+        if acao == "correio_excluir":
+            return _correio_ler_excluir(sa, uid, dados.get("id"), True)
+        if acao == "correio_ler":
+            return _correio_ler_excluir(sa, uid, dados.get("id"), False)
+        return _sis(False, "acao_desconhecida")
+    except Exception as e:
+        print("sistema", acao, "falhou:", type(e).__name__, e)
+        motivo = "conflito" if "conflito" in str(e) \
+            else "backend_indisponivel"
+        return _sis(False, motivo)
+
+async def _responder_sistema(ws, acao, pedido_id, resultado):
+    await _despachar_pushes(resultado.get("pushes"))
+    await enviar(ws, {
+        "tipo": "sistema_resultado", "acao": acao,
+        "pedido_id": pedido_id, "ok": resultado["ok"],
+        "motivo": resultado["motivo"],
+        "mensagem": resultado["mensagem"],
+        "dados": resultado["dados"],
+        "carteira": resultado["carteira"]})
+
+async def _tratar_sistema(ws, estado, dados):
+    acao = str(dados.get("acao", ""))[:48]
+    pedido_id = str(dados.get("pedido_id", ""))[:64]
+    token = dados.get("token")
+    uid = estado.get("uid")
+    if token:
+        identidade = await asyncio.to_thread(validar_identidade, token)
+        if not identidade:
+            await _responder_sistema(
+                ws, acao, pedido_id, _sis(False, "sem_login"))
+            return
+        if uid and uid != identidade["uid"]:
+            _remover_presenca(ws, estado)  # presenca era do uid velho
+        uid = identidade["uid"]
+        estado["uid"] = uid
+        estado["provedor"] = identidade["provedor"]
+    if not uid:
+        if acao == "gacha_info":
+            await _responder_sistema(
+                ws, acao, pedido_id,
+                _sis(True, dados=_dados_gacha_info()))
+        elif acao == "eventos":
+            await _responder_sistema(
+                ws, acao, pedido_id,
+                _sis(True, dados=_dados_eventos(None)))
+        else:
+            await _responder_sistema(
+                ws, acao, pedido_id, _sis(False, "sem_login"))
+        return
+    corpo = dados.get("dados") if isinstance(dados.get("dados"), dict) \
+        else {}
+    if acao in ACOES_CONVITE:
+        motivo = await asyncio.to_thread(_checar_acesso, uid)
+        if motivo:
+            mensagem = ""
+            if motivo == "banido":
+                ban = await asyncio.to_thread(verificar_banimento, uid)
+                mensagem = mensagem_banimento(ban)
+            await _responder_sistema(
+                ws, acao, pedido_id, _sis(False, motivo, mensagem))
+            return
+        resultado = await _executar_convite(ws, estado, uid, acao, corpo)
+        await _responder_sistema(ws, acao, pedido_id, resultado)
+        return
+    reserva = {"nome": estado.get("nome", ""),
+               "genero": estado.get("genero", "M"),
+               "provedor": estado.get("provedor", "")}
+    resultado = await asyncio.to_thread(
+        _executar_sistema_sync, uid, reserva, acao, corpo)
+    await _responder_sistema(ws, acao, pedido_id, resultado)
+
+# --- Convites de amigo: x1 comum (nao ranqueada), 60s, em memoria ---
+def _convite_do_par(uid_a, uid_b):
+    for convite_id, convite in convites.items():
+        if {convite["de_uid"], convite["para_uid"]} == {uid_a, uid_b}:
+            return convite_id, convite
+    return None, None
+
+async def _expirar_convite(convite_id):
+    await asyncio.sleep(CONVITE_VALIDADE_SEG + 1)
+    convite = convites.pop(convite_id, None)
+    if not convite:
+        return
+    await _push_uid(convite["de_uid"], {
+        "tipo": "amigo_convite_recusado",
+        "para_nome": convite["para_nome"],
+        "convite_id": convite_id, "motivo": "expirado"})
+    await _push_uid(convite["para_uid"], {
+        "tipo": "amigo_convite_recusado",
+        "para_nome": convite["de_nome"],
+        "convite_id": convite_id, "motivo": "expirado"})
+
+def _ws_presenca_livre(uid):
+    """Conexao de presenca do uid fora de partida, ou None."""
+    for ws in presenca.get(uid, ()):
+        estado = conexoes.get(ws)
+        if estado is not None and estado.get("codigo") is None:
+            return ws
+    return None
+
+async def _executar_convite(ws, estado, uid, acao, dados):
+    agora = time.time()
+    if acao == "amigo_convidar":
+        def preparar():
+            sa = _service_account()
+            alvo = _resolver_nick(sa, dados.get("nome"))
+            if not alvo:
+                return None
+            outro_uid, outro_nome, outro_genero = alvo
+            amizade = _ler_doc(sa, f"amizades/{uid}/amigos/{outro_uid}")
+            perfil = _perfil_registrado(
+                sa, uid, {"nome": estado.get("nome", ""),
+                          "genero": estado.get("genero", "M")})
+            return outro_uid, outro_nome, outro_genero, \
+                amizade is not None, perfil
+        try:
+            prep = await asyncio.to_thread(preparar)
+        except Exception as e:
+            print("convidar falhou:", type(e).__name__, e)
+            return _sis(False, "backend_indisponivel")
+        if prep is None:
+            return _sis(False, "nao_encontrado",
+                        "Jogador nao encontrado com esse nome.")
+        outro_uid, outro_nome, outro_genero, eh_amigo, perfil = prep
+        if outro_uid == uid:
+            return _sis(False, "auto_pedido",
+                        "Nao da pra convidar voce mesmo.")
+        if not eh_amigo:
+            return _sis(False, "nao_e_amigo")
+        if estado.get("codigo") is not None:
+            return _sis(False, "alvo_indisponivel",
+                        "Sai da partida atual primeiro.")
+        if _ws_presenca_livre(outro_uid) is None:
+            return _sis(False, "alvo_offline"
+                        if not _online(outro_uid)
+                        else "alvo_indisponivel")
+        existente_id, existente = _convite_do_par(uid, outro_uid)
+        if existente is not None:
+            if existente["expira_em"] > agora:
+                return _sis(False, "convite_pendente")
+            convites.pop(existente_id, None)
+        convite_id = secrets.token_hex(8)
+        expira_em = int(agora) + CONVITE_VALIDADE_SEG
+        convites[convite_id] = {
+            "de_uid": uid, "para_uid": outro_uid,
+            "de_nome": perfil["nome"], "de_genero": perfil["genero"],
+            "para_nome": outro_nome, "para_genero": outro_genero,
+            "expira_em": expira_em, "criado_em": int(agora)}
+        asyncio.create_task(_expirar_convite(convite_id))
+        return _sis(True, dados={"convite_id": convite_id,
+                                 "expira_em": expira_em,
+                                 "nome": outro_nome},
+                    pushes=[("uid", outro_uid, {
+                        "tipo": "amigo_convite",
+                        "convite_id": convite_id,
+                        "de_nome": perfil["nome"],
+                        "expira_em": expira_em})])
+    convite_id = str(dados.get("convite_id", ""))[:64]
+    convite = convites.get(convite_id)
+    if acao == "amigo_recusar_convite":
+        if convite is None or convite["para_uid"] != uid:
+            return _sis(False, "convite_inexistente")
+        del convites[convite_id]
+        return _sis(True, dados={"convite_id": convite_id},
+                    pushes=[("uid", convite["de_uid"], {
+                        "tipo": "amigo_convite_recusado",
+                        "para_nome": convite["para_nome"],
+                        "convite_id": convite_id,
+                        "motivo": "recusado"})])
+    if acao == "amigo_cancelar_convite":
+        if convite is None or convite["de_uid"] != uid:
+            return _sis(False, "convite_inexistente")
+        del convites[convite_id]
+        return _sis(True, dados={"convite_id": convite_id},
+                    pushes=[("uid", convite["para_uid"], {
+                        "tipo": "amigo_convite_recusado",
+                        "para_nome": convite["de_nome"],
+                        "convite_id": convite_id,
+                        "motivo": "cancelado"})])
+    # amigo_aceitar_convite: cria a sala comum ja iniciada com as
+    # conexoes de presenca dos dois (elas viram as da partida).
+    if convite is None or convite["para_uid"] != uid:
+        return _sis(False, "convite_inexistente")
+    if convite["expira_em"] <= agora:
+        del convites[convite_id]
+        return _sis(False, "convite_expirado")
+    if len(salas) >= MAX_SALAS:
+        return _sis(False, "backend_indisponivel", "Servidor cheio.")
+    ws_de = _ws_presenca_livre(convite["de_uid"])
+    # A conexao de PRESENCA vira a da partida (mesmo se o aceite
+    # veio por outra conexao do mesmo uid).
+    ws_para = _ws_presenca_livre(uid) or (
+        ws if estado.get("codigo") is None else None)
+    if ws_de is None or ws_para is None or ws_de is ws_para:
+        del convites[convite_id]
+        return _sis(False, "alvo_indisponivel",
+                    "O amigo nao esta mais disponivel.")
+    del convites[convite_id]
+    codigo = novo_codigo()
+    de_brancas = secrets.choice([True, False])
+    lados = [  # [brancas, pretas]
+        {"ws": ws_de, "uid": convite["de_uid"],
+         "nome": convite["de_nome"], "genero": convite["de_genero"]},
+        {"ws": ws_para, "uid": uid,
+         "nome": convite["para_nome"], "genero": convite["para_genero"]}]
+    if not de_brancas:
+        lados.reverse()
+    sala = {"jogadores": [lados[0]["ws"], lados[1]["ws"]],
+            "perfis": [{"nome": lados[0]["nome"],
+                        "genero": lados[0]["genero"]},
+                       {"nome": lados[1]["nome"],
+                        "genero": lados[1]["genero"]}],
+            "uids": [lados[0]["uid"], lados[1]["uid"]],
+            "ranqueada": False, "capturas": [[], []],
+            "partida_id": secrets.token_hex(16),
+            "recompensada": False, "tabuleiro": chess.Board(),
+            "iniciou": True, "encerrada": False}
+    salas[codigo] = sala
+    pushes = []
+    minha_cor = None
+    for i, lado in enumerate(lados):
+        estado_lado = conexoes.get(lado["ws"])
+        if estado_lado is not None:
+            _remover_presenca(lado["ws"], estado_lado)
+            estado_lado.update(codigo=codigo, cor=(i == 0),
+                               uid=lado["uid"])
+        cor = "brancas" if i == 0 else "pretas"
+        if lado["uid"] == uid:
+            minha_cor = cor
+        pushes.append(("ws", lado["ws"], {
+            "tipo": "amigo_partida", "codigo": codigo, "cor": cor,
+            "pronta": True, "fen": sala["tabuleiro"].fen(),
+            **info_sala(sala, i)}))
+    return _sis(True, dados={"convite_id": convite_id,
+                             "codigo": codigo, "cor": minha_cor},
+                pushes=pushes)
+
+
+# --- Painel dev ---
+DEV_SESSAO_SEG = 2 * 3600
+DEV_LOGIN_MAX_MIN = 5
+
+def _chave_dev():
+    return os.environ.get("CHESSLANDS_DEV_CHAVE", "") or ""
+
+def _emitir_sessao_dev():
+    """Token de sessao dev: expira.nonce.assinatura HMAC-SHA256
+    com a chave do painel (trocar a chave invalida as sessoes)."""
+    expira = int(time.time()) + DEV_SESSAO_SEG
+    nonce = secrets.token_hex(8)
+    assinatura = hmac.new(
+        _chave_dev().encode(), f"dev:{expira}:{nonce}".encode(),
+        hashlib.sha256).hexdigest()
+    return f"{expira}.{nonce}.{assinatura}", expira
+
+def _sessao_dev_valida(sessao):
+    chave = _chave_dev()
+    if not chave or not sessao:
+        return False
+    try:
+        expira_s, nonce, assinatura = str(sessao).split(".")
+        expira = int(expira_s)
+    except (ValueError, AttributeError):
+        return False
+    if expira <= int(time.time()):
+        return False
+    esperada = hmac.new(
+        chave.encode(), f"dev:{expira}:{nonce}".encode(),
+        hashlib.sha256).hexdigest()
+    return hmac.compare_digest(assinatura, esperada)
+
+def _dev_rate_limit(estado, ip):
+    """True se estourou 5 tentativas/min (conexao ou IP). Registra
+    a tentativa atual."""
+    agora = time.time()
+    for lista in (estado["dev_tentativas"],
+                  _dev_login_ip.setdefault(ip, [])):
+        lista[:] = [t for t in lista if agora - t < 60]
+    estourou = len(estado["dev_tentativas"]) >= DEV_LOGIN_MAX_MIN \
+        or len(_dev_login_ip[ip]) >= DEV_LOGIN_MAX_MIN
+    estado["dev_tentativas"].append(agora)
+    _dev_login_ip[ip].append(agora)
+    if len(_dev_login_ip) > 10000:  # poda IPs velhos
+        for chave_ip in [k for k, v in _dev_login_ip.items()
+                         if not v or agora - v[-1] >= 60]:
+            del _dev_login_ip[chave_ip]
+    return estourou
+
+def _dev_resposta(ok, motivo="", mensagem="", dados=None, pushes=None):
+    return {"ok": bool(ok), "motivo": motivo,
+            "mensagem": mensagem or MENSAGENS_MOTIVO.get(motivo, ""),
+            "dados": dados or {}, "pushes": pushes or []}
+
+def _write_dev_acao(acao, alvo_uid, alvo_nome, agora, **detalhes):
+    """Auditoria dev_acoes/{id} (toda acao dev grava, alem da
+    transacao dev_* quando mexe em saldo/skin/correio)."""
+    return _write_doc(f"dev_acoes/{secrets.token_hex(10)}", {
+        "acao": acao, "alvo_uid": alvo_uid or "",
+        "alvo_nome": alvo_nome or "", "criado_em": int(agora),
+        "detalhes_json": json.dumps(detalhes, ensure_ascii=False)})
+
+def _ficha_jogador(sa, uid, nome_exibicao, genero_reserva):
+    perfil = _perfil_registrado(
+        sa, uid, {"nome": nome_exibicao, "genero": genero_reserva})
+    carteira = _ler_doc(sa, f"carteiras/{uid}")
+    ranqueada = _ler_doc(sa, f"ranqueada/{uid}")
+    progresso = _ler_doc(sa, f"progresso/{uid}") or {}
+    banimento = _ler_doc(sa, f"banimentos/{uid}")
+    inventario = [{"skin_id": doc_id,
+                   "peca": campos.get("peca", ""),
+                   "raridade": normalizar_raridade(
+                       campos.get("raridade")) or campos.get(
+                           "raridade", ""),
+                   "pack": campos.get("pack", ""),
+                   "equipada": bool(campos.get("equipada"))}
+                  for doc_id, campos in
+                  _listar_docs(sa, f"inventarios/{uid}/skins")]
+    xp = int((carteira or {}).get("xp") or 0)
+    patente = patente_de_pontos(
+        int((ranqueada or {}).get("pontos") or 0),
+        perfil["genero"]) if ranqueada is not None else None
+    return {"uid": uid, "nome": perfil["nome"],
+            "genero": perfil["genero"], "provedor": perfil["provedor"],
+            "carteira": carteira_publica(carteira),
+            "nivel": nivel_de_xp(xp), "xp": xp,
+            "patente": patente,
+            "pontos_ranqueada": int((ranqueada or {}).get("pontos") or 0)
+            if ranqueada is not None else None,
+            "skins": sorted(inventario, key=lambda s: s["skin_id"]),
+            "banimento": banimento,
+            "banido": verificar_banimento(uid) is not None,
+            "progresso": progresso,
+            "eventos": _dados_eventos(progresso),
+            "missoes": _dados_missoes(progresso, carteira, time.time())}
+
+def _dev_buscar(sa, dados):
+    alvo = _resolver_nick(sa, dados.get("nome"))
+    if not alvo:
+        return _dev_resposta(False, "nao_encontrado",
+                             "Jogador nao encontrado com esse nome.")
+    uid, nome, genero = alvo
+    return _dev_resposta(True, dados={
+        "jogador": _ficha_jogador(sa, uid, nome, genero)})
+
+def _dev_alvo(sa, dados):
+    alvo = _resolver_nick(sa, dados.get("nome"))
+    if not alvo:
+        raise _AbortarTx(_dev_resposta(
+            False, "nao_encontrado",
+            "Jogador nao encontrado com esse nome."))
+    return alvo
+
+def _dev_ajustar_moedas(sa, dados):
+    """Define gratis/paga/xp absolutos (so os campos enviados)."""
+    ajustes = {}
+    for campo in ("gratis", "paga", "xp"):
+        if campo in dados and dados[campo] is not None:
+            valor = dados[campo]
+            if type(valor) is not int or not 0 <= valor <= 10000000:
+                return _dev_resposta(False, "dados_invalidos",
+                                     f"{campo} invalido.")
+            ajustes[campo] = valor
+    if not ajustes:
+        return _dev_resposta(False, "dados_invalidos",
+                             "Nenhum valor pra ajustar.")
+    agora = time.time()
+    def funcao(ler, listar, ler_bruto):
+        uid, nome, _genero = _dev_alvo(sa, dados)
+        carteira = ler(f"carteiras/{uid}")
+        nova = _carteira_base(carteira)
+        deltas = {campo: ajustes[campo] - nova[campo]
+                  for campo in ajustes}
+        nova.update(ajustes)
+        writes = [_write_carteira(uid, nova, agora),
+                  _write_tx(secrets.token_hex(20), uid,
+                            "dev_ajustar_moedas", "dev", agora,
+                            gratis_delta=deltas.get("gratis", 0),
+                            paga_delta=deltas.get("paga", 0),
+                            xp_delta=deltas.get("xp", 0)),
+                  _write_dev_acao("ajustar_moedas", uid, nome, agora,
+                                  ajustes=ajustes, deltas=deltas)]
+        snapshot = _write_snapshot_ranqueada(
+            uid, ler_bruto(f"ranqueada/{uid}"), nova["xp"], agora)
+        if snapshot:
+            writes.append(snapshot)
+        return _dev_resposta(True, dados={
+            "nome": nome, "carteira": carteira_publica(nova)}), writes
+    return _executar_transacao(sa, funcao)
+
+def _dev_remover_skin(sa, dados):
+    skin_id = str(dados.get("skin_id", ""))[:64]
+    if skin_id in {f"padrao_{p}" for p in PECAS}:
+        return _dev_resposta(False, "skin_padrao")
+    agora = time.time()
+    def funcao(ler, listar, ler_bruto):
+        uid, nome, _genero = _dev_alvo(sa, dados)
+        inventario = dict(listar(f"inventarios/{uid}/skins"))
+        doc = inventario.get(skin_id)
+        if doc is None:
+            raise _AbortarTx(_dev_resposta(False, "skin_inexistente"))
+        writes = [_write_delete(f"inventarios/{uid}/skins/{skin_id}")]
+        desequipada = bool(doc.get("equipada"))
+        if desequipada:
+            # Equipada removida: a padrao da peca volta a equipar.
+            padrao_id = f"padrao_{doc.get('peca', '')}"
+            if doc.get("peca") in PECAS:
+                if padrao_id in inventario:
+                    writes.append(_write_doc(
+                        f"inventarios/{uid}/skins/{padrao_id}",
+                        dict(inventario[padrao_id], equipada=True)))
+                else:
+                    writes += _writes_padrao(
+                        uid, [c for sid, c in inventario.items()
+                              if sid != skin_id], agora)
+        writes.append(_write_tx(
+            secrets.token_hex(20), uid, "dev_remover_skin", "dev",
+            agora, skin_id=skin_id))
+        writes.append(_write_dev_acao(
+            "remover_skin", uid, nome, agora, skin_id=skin_id,
+            estava_equipada=desequipada))
+        return _dev_resposta(True, dados={
+            "nome": nome, "skin_id": skin_id,
+            "estava_equipada": desequipada}), writes
+    return _executar_transacao(sa, funcao)
+
+def _dev_banir(sa, dados, banir=True):
+    agora = time.time()
+    tipo = str(dados.get("tipo", "temporario"))
+    horas = dados.get("horas")
+    if banir and tipo not in ("temporario", "permanente"):
+        return _dev_resposta(False, "dados_invalidos", "Tipo invalido.")
+    if banir and tipo == "temporario" and (
+            type(horas) not in (int, float) or not 0 < horas <= 24 * 365):
+        return _dev_resposta(False, "dados_invalidos",
+                             "Horas invalidas.")
+    motivo = str(dados.get("motivo", ""))[:200]
+    def funcao(ler, listar, ler_bruto):
+        uid, nome, _genero = _dev_alvo(sa, dados)
+        if banir:
+            doc = {"tipo": tipo, "motivo": motivo,
+                   "criado_em": int(agora), "por": "dev",
+                   "ate": int(agora + horas * 3600)
+                   if tipo == "temporario" else 0}
+            writes = [_write_doc(f"banimentos/{uid}", doc)]
+            mensagem = mensagem_banimento(doc)
+        else:
+            doc = None
+            writes = [_write_delete(f"banimentos/{uid}")]
+            mensagem = ""
+        writes.append(_write_tx(
+            secrets.token_hex(20), uid,
+            "dev_banir" if banir else "dev_desbanir", "dev", agora,
+            motivo=motivo))
+        writes.append(_write_dev_acao(
+            "banir" if banir else "desbanir", uid, nome, agora,
+            tipo=tipo if banir else "", horas=horas if banir else None,
+            motivo=motivo))
+        pushes = []
+        if banir:
+            pushes.append(("uid", uid, {"tipo": "banido",
+                                        "mensagem": mensagem}))
+        return _dev_resposta(True, dados={
+            "nome": nome, "banimento": doc}, pushes=pushes), writes
+    # Presenca nao e removida aqui: o push "banido" ainda precisa
+    # chegar nela (despachado depois, em _tratar_dev) e as acoes
+    # sistema/convite seguintes ja barram pelo banimento gravado.
+    return _executar_transacao(sa, funcao)
+
+def _dev_enviar_correio(sa, dados):
+    categoria = str(dados.get("categoria", "sistema"))
+    destino = str(dados.get("destino", "")).strip()
+    titulo = str(dados.get("titulo", "")).strip()[:120]
+    texto = str(dados.get("texto", ""))[:2000]
+    anexos_brutos = dados.get("anexos") \
+        if isinstance(dados.get("anexos"), dict) else {}
+    if categoria not in ("email", "sistema"):
+        return _dev_resposta(False, "dados_invalidos",
+                             "Categoria invalida (email|sistema).")
+    if not titulo or not texto:
+        return _dev_resposta(False, "dados_invalidos",
+                             "Titulo e texto sao obrigatorios.")
+    anexos = {"gratis": 0, "paga": 0, "xp": 0, "skins": []}
+    for campo in ("gratis", "paga", "xp"):
+        valor = anexos_brutos.get(campo, 0)
+        if type(valor) is not int or not 0 <= valor <= 1000000:
+            return _dev_resposta(False, "dados_invalidos",
+                                 f"Anexo {campo} invalido.")
+        anexos[campo] = valor
+    skins = anexos_brutos.get("skins") or []
+    if not isinstance(skins, list) or len(skins) > 10:
+        return _dev_resposta(False, "dados_invalidos",
+                             "Lista de skins invalida.")
+    for skin_id in skins:
+        if _skin_info(str(skin_id)) is None:
+            return _dev_resposta(
+                False, "dados_invalidos",
+                f"Skin nao concedivel: {skin_id} (padrao/desconhecida).")
+        if str(skin_id) not in anexos["skins"]:
+            anexos["skins"].append(str(skin_id))
+    agora = time.time()
+    item_id = secrets.token_hex(10)
+    campos = {"categoria": categoria, "titulo": titulo,
+              "texto": texto, "anexos": anexos,
+              "criado_em": int(agora),
+              "expira_em": int(agora) + CORREIO_VALIDADE_SEG,
+              "lido": False, "coletado": False}
+    if destino.lower() in ("todos", "global", "*"):
+        caminho = f"correio_global/{item_id}"
+        alvo_uid, alvo_nome = "", "todos"
+    else:
+        alvo = _resolver_nick(sa, destino)
+        if not alvo:
+            return _dev_resposta(False, "nao_encontrado",
+                                 "Destino nao encontrado.")
+        alvo_uid, alvo_nome, _genero = alvo
+        caminho = f"correio/{alvo_uid}/itens/{item_id}"
+    writes = [_write_doc(caminho, campos, criar_apenas=True),
+              _write_tx(secrets.token_hex(20), alvo_uid or "todos",
+                        "dev_enviar_correio", "dev", agora,
+                        correio_id=item_id, categoria=categoria),
+              _write_dev_acao("enviar_correio", alvo_uid, alvo_nome,
+                              agora, correio_id=item_id,
+                              categoria=categoria, titulo=titulo,
+                              anexos=anexos)]
+    status, _ = _fs(sa, "POST", ":commit", {"writes": writes})
+    if status != 200:
+        raise RuntimeError(f"commit correio {status}")
+    pushes = []
+    if alvo_uid:
+        if _online(alvo_uid):
+            pushes.append(("uid", alvo_uid, {
+                "tipo": "correio_novo",
+                "nao_lidos": _contar_nao_lidos(sa, alvo_uid)}))
+    else:
+        for uid_online in list(presenca):
+            pushes.append(("uid", uid_online, {
+                "tipo": "correio_novo",
+                "nao_lidos": _contar_nao_lidos(sa, uid_online)}))
+    return _dev_resposta(True, dados={
+        "id": item_id, "destino": alvo_nome, "categoria": categoria},
+        pushes=pushes)
+
+def _dev_deletar(sa, dados):
+    """Apaga a conta do Firestore: nomes, perfis, carteiras,
+    inventarios, ranqueada, progresso, amizades/pedidos (os dois
+    lados), correio/correio_estado e banimento. NAO apaga
+    transacoes nem dev_acoes (historico/auditoria ficam) nem o
+    usuario no Firebase Auth (sem Admin SDK aqui; o nick libera e
+    um novo registro cria conta nova). Exige confirmar=true."""
+    if dados.get("confirmar") is not True:
+        return _dev_resposta(False, "confirmacao_necessaria",
+                             "Confirma a delecao pra continuar.")
+    alvo = _resolver_nick(sa, dados.get("nome"))
+    if not alvo:
+        return _dev_resposta(False, "nao_encontrado",
+                             "Jogador nao encontrado com esse nome.")
+    uid, nome, _genero = alvo
+    agora = time.time()
+    caminhos = [f"nomes/{nome.lower()}", f"perfis/{uid}",
+                f"carteiras/{uid}", f"ranqueada/{uid}",
+                f"progresso/{uid}", f"banimentos/{uid}"]
+    for doc_id, _ in _listar_docs(sa, f"inventarios/{uid}/skins"):
+        caminhos.append(f"inventarios/{uid}/skins/{doc_id}")
+    for outro_uid, _ in _listar_docs(sa, f"amizades/{uid}/amigos"):
+        caminhos.append(f"amizades/{uid}/amigos/{outro_uid}")
+        caminhos.append(f"amizades/{outro_uid}/amigos/{uid}")
+    for outro_uid, _ in _listar_docs(sa, f"pedidos/{uid}/itens"):
+        caminhos.append(f"pedidos/{uid}/itens/{outro_uid}")
+        caminhos.append(f"pedidos/{outro_uid}/itens/{uid}")
+    for doc_id, _ in _listar_docs(sa, f"correio/{uid}/itens"):
+        caminhos.append(f"correio/{uid}/itens/{doc_id}")
+    for doc_id, _ in _listar_docs(sa, f"correio_estado/{uid}/itens"):
+        caminhos.append(f"correio_estado/{uid}/itens/{doc_id}")
+    # Auditoria primeiro: se a delecao falhar no meio, o registro
+    # da tentativa existe e repetir a acao termina o servico.
+    auditoria = [
+        _write_tx(secrets.token_hex(20), uid, "dev_deletar_conta",
+                  "dev", agora),
+        _write_dev_acao("deletar", uid, nome, agora,
+                        documentos=len(caminhos))]
+    status, _ = _fs(sa, "POST", ":commit", {"writes": auditoria})
+    if status != 200:
+        raise RuntimeError(f"commit auditoria {status}")
+    for i in range(0, len(caminhos), 400):
+        writes = [_write_delete(c) for c in caminhos[i:i + 400]]
+        status, _ = _fs(sa, "POST", ":commit", {"writes": writes})
+        if status != 200:
+            raise RuntimeError(f"commit deletar {status}")
+    presenca.pop(uid, None)
+    return _dev_resposta(True, dados={
+        "nome": nome, "uid": uid,
+        "documentos_apagados": len(caminhos)})
+
+def _dev_catalogo():
+    skins = []
+    for item in sorted(_itens_catalogo_loja().values(),
+                       key=lambda i: (i["ordem"], i["id"])):
+        skins.append({"skin_id": item["id"], "nome": item["nome"],
+                      "peca": item["peca"],
+                      "raridade": item["raridade"],
+                      "pack": item["pack"], "ativo": item["ativo"],
+                      "preco_gratis": item["preco_gratis"],
+                      "preco_paga": item["preco_paga"]})
+    return {"skins": skins, "gacha": _dados_gacha_info(),
+            "eventos": _dados_eventos(None)}
+
+def _executar_dev_sync(acao, dados):
+    sa = _service_account()
+    if acao == "catalogo":
+        return _dev_resposta(True, dados=_dev_catalogo())
+    if sa is None:
+        return _dev_resposta(False, "backend_nao_configurado")
+    try:
+        if acao == "buscar":
+            return _dev_buscar(sa, dados)
+        if acao == "ajustar_moedas":
+            return _dev_ajustar_moedas(sa, dados)
+        if acao == "remover_skin":
+            return _dev_remover_skin(sa, dados)
+        if acao == "banir":
+            return _dev_banir(sa, dados, True)
+        if acao == "desbanir":
+            return _dev_banir(sa, dados, False)
+        if acao == "deletar":
+            return _dev_deletar(sa, dados)
+        if acao == "enviar_correio":
+            return _dev_enviar_correio(sa, dados)
+        return _dev_resposta(False, "acao_desconhecida")
+    except _AbortarTx as e:
+        return e.resultado
+    except Exception as e:
+        print("dev", acao, "falhou:", type(e).__name__, e)
+        return _dev_resposta(False, "backend_indisponivel")
+
+async def _tratar_dev(ws, estado, dados):
+    acao = str(dados.get("acao", ""))[:48]
+    corpo = dados.get("dados") if isinstance(dados.get("dados"), dict) \
+        else {}
+    if acao == "login":
+        chave = _chave_dev()
+        if not chave:
+            resultado = _dev_resposta(False, "painel_desativado")
+        else:
+            ip = ws.remote_address[0] if ws.remote_address else "?"
+            if _dev_rate_limit(estado, ip):
+                resultado = _dev_resposta(False, "rate_limit")
+            elif not hmac.compare_digest(
+                    str(dados.get("chave", "")), chave):
+                resultado = _dev_resposta(False, "chave_invalida")
+            else:
+                sessao, expira = _emitir_sessao_dev()
+                resultado = _dev_resposta(True, dados={
+                    "sessao": sessao, "expira_em": expira})
+        await enviar(ws, {"tipo": "dev_resultado", "acao": acao,
+                          "ok": resultado["ok"],
+                          "motivo": resultado["motivo"],
+                          "mensagem": resultado["mensagem"],
+                          "dados": resultado["dados"]})
+        return
+    if not _chave_dev():
+        resultado = _dev_resposta(False, "painel_desativado")
+    elif not _sessao_dev_valida(dados.get("sessao")):
+        resultado = _dev_resposta(False, "sessao_invalida")
+    else:
+        resultado = await asyncio.to_thread(
+            _executar_dev_sync, acao, corpo)
+        await _despachar_pushes(resultado.get("pushes"))
+    await enviar(ws, {"tipo": "dev_resultado", "acao": acao,
+                      "ok": resultado["ok"],
+                      "motivo": resultado["motivo"],
+                      "mensagem": resultado["mensagem"],
+                      "dados": resultado["dados"]})
+
+
+# Pagina do painel dev (GET /dev): HTML/JS inline, sem recurso
+# externo. A API vai pelo mesmo WebSocket do jogo ({"tipo":"dev"});
+# a chave so viaja no login, a sessao fica em sessionStorage.
+PAGINA_DEV_HTML = r"""<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ChessLands — Painel Dev</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#17121f;color:#eee;
+ margin:0;padding:16px;max-width:860px;margin-inline:auto}
+h1{font-size:20px} h2{font-size:16px;margin-top:24px}
+.card{background:#241a33;border:1px solid #4a3566;border-radius:10px;
+ padding:14px;margin:12px 0}
+input,select,textarea{background:#120d1a;color:#eee;border:1px solid
+ #4a3566;border-radius:6px;padding:8px;margin:4px 4px 4px 0;
+ font-size:14px}
+textarea{width:96%;min-height:64px}
+button{background:#7b4bb7;color:#fff;border:0;border-radius:6px;
+ padding:9px 14px;margin:4px 4px 4px 0;cursor:pointer;font-size:14px}
+button.perigo{background:#a83232}
+pre{white-space:pre-wrap;word-break:break-word;background:#120d1a;
+ padding:10px;border-radius:8px;font-size:12px;max-height:320px;
+ overflow:auto}
+#status{color:#c9a7eb;min-height:20px}
+label{font-size:13px;color:#cbb8e6}
+.oculto{display:none}
+</style>
+</head>
+<body>
+<h1>ChessLands — Painel Dev</h1>
+<div id="status"></div>
+
+<div class="card" id="card-login">
+  <h2>Login</h2>
+  <input type="password" id="chave" placeholder="Chave dev"
+    autocomplete="current-password">
+  <button id="btn-login">Entrar</button>
+</div>
+
+<div id="painel" class="oculto">
+  <div class="card">
+    <h2>Buscar jogador</h2>
+    <input id="busca-nome" placeholder="Nick (3-8 caracteres)">
+    <button id="btn-buscar">Buscar</button>
+    <pre id="ficha">Nenhum jogador carregado.</pre>
+  </div>
+
+  <div class="card">
+    <h2>Ajustar moedas (valores absolutos)</h2>
+    <label>♥ grátis <input id="aj-gratis" type="number" min="0"></label>
+    <label>♠ paga <input id="aj-paga" type="number" min="0"></label>
+    <label>XP <input id="aj-xp" type="number" min="0"></label>
+    <button id="btn-ajustar">Aplicar no jogador buscado</button>
+  </div>
+
+  <div class="card">
+    <h2>Remover skin do cofre</h2>
+    <select id="rem-skin"></select>
+    <button id="btn-remover-skin" class="perigo">Remover skin</button>
+  </div>
+
+  <div class="card">
+    <h2>Banimento</h2>
+    <select id="ban-tipo">
+      <option value="temporario">Temporário</option>
+      <option value="permanente">Permanente</option>
+    </select>
+    <label>Horas <input id="ban-horas" type="number" min="1" value="24"></label>
+    <input id="ban-motivo" placeholder="Motivo">
+    <button id="btn-banir" class="perigo">Banir</button>
+    <button id="btn-desbanir">Desbanir</button>
+  </div>
+
+  <div class="card">
+    <h2>Enviar correio</h2>
+    <select id="cor-categoria">
+      <option value="email">Email</option>
+      <option value="sistema">Sistema</option>
+    </select>
+    <input id="cor-destino" placeholder="Nick ou 'todos'">
+    <input id="cor-titulo" placeholder="Título" style="width:60%">
+    <textarea id="cor-texto" placeholder="Texto"></textarea>
+    <label>♥ <input id="cor-gratis" type="number" min="0" value="0"></label>
+    <label>♠ <input id="cor-paga" type="number" min="0" value="0"></label>
+    <label>XP <input id="cor-xp" type="number" min="0" value="0"></label>
+    <div id="cor-skins"></div>
+    <button id="btn-correio">Enviar correio</button>
+  </div>
+
+  <div class="card">
+    <h2>Deletar conta</h2>
+    <p>Apaga nome, perfil, carteira, cofre, ranqueada, progresso,
+    amizades, correio e banimento. Histórico de transações fica.</p>
+    <button id="btn-deletar" class="perigo">Deletar jogador buscado</button>
+  </div>
+</div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let ws = null, pendentes = {}, jogadorAtual = null;
+
+function status(texto){ $("status").textContent = texto; }
+function conectar(){
+  if(ws && ws.readyState <= 1) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    ws = new WebSocket(proto + "//" + location.host + "/");
+    ws.onopen = resolve;
+    ws.onerror = reject;
+    ws.onmessage = ev => {
+      let msg; try{ msg = JSON.parse(ev.data); }catch(e){ return; }
+      if(msg.tipo === "dev_resultado" && pendentes[msg.acao]){
+        pendentes[msg.acao](msg); delete pendentes[msg.acao];
+      }
+    };
+    ws.onclose = () => { ws = null; };
+  });
+}
+async function dev(acao, dados, extra){
+  await conectar();
+  return new Promise(resolve => {
+    pendentes[acao] = resolve;
+    ws.send(JSON.stringify(Object.assign(
+      {tipo:"dev", acao:acao, dados:dados || {},
+       sessao: sessionStorage.getItem("dev_sessao") || ""}, extra || {})));
+  });
+}
+function mostrar(r){
+  status(r.ok ? "OK." : ("Erro: " + (r.mensagem || r.motivo)));
+  return r.ok;
+}
+async function carregarCatalogo(){
+  const r = await dev("catalogo");
+  if(!r.ok) return;
+  const caixa = $("cor-skins"); caixa.textContent = "";
+  for(const skin of r.dados.skins){
+    const rotulo = document.createElement("label");
+    const cx = document.createElement("input");
+    cx.type = "checkbox"; cx.value = skin.skin_id;
+    cx.className = "cor-skin";
+    rotulo.append(cx, document.createTextNode(
+      " " + skin.nome + " (" + skin.raridade + ") "));
+    caixa.append(rotulo);
+  }
+}
+function abrirPainel(){
+  $("card-login").classList.add("oculto");
+  $("painel").classList.remove("oculto");
+  carregarCatalogo();
+}
+$("btn-login").onclick = async () => {
+  const r = await dev("login", {}, {chave: $("chave").value});
+  if(mostrar(r)){
+    sessionStorage.setItem("dev_sessao", r.dados.sessao);
+    $("chave").value = "";
+    abrirPainel();
+  }
+};
+$("chave").addEventListener("keydown", e => {
+  if(e.key === "Enter") $("btn-login").click();
+});
+async function buscar(nome){
+  const r = await dev("buscar", {nome: nome});
+  if(!mostrar(r)){ jogadorAtual = null; return; }
+  jogadorAtual = r.dados.jogador;
+  $("ficha").textContent = JSON.stringify(jogadorAtual, null, 2);
+  const c = jogadorAtual.carteira || {};
+  $("aj-gratis").value = c.gratis ?? "";
+  $("aj-paga").value = c.paga ?? "";
+  $("aj-xp").value = c.xp ?? "";
+  const sel = $("rem-skin"); sel.textContent = "";
+  for(const skin of jogadorAtual.skins){
+    if(skin.skin_id.startsWith("padrao_")) continue;
+    const op = document.createElement("option");
+    op.value = skin.skin_id;
+    op.textContent = skin.skin_id + (skin.equipada ? " (equipada)" : "");
+    sel.append(op);
+  }
+}
+$("btn-buscar").onclick = () => buscar($("busca-nome").value.trim());
+function exigirJogador(){
+  if(!jogadorAtual){ status("Busca um jogador primeiro."); return false; }
+  return true;
+}
+$("btn-ajustar").onclick = async () => {
+  if(!exigirJogador()) return;
+  const dados = {nome: jogadorAtual.nome};
+  for(const [campo, id] of [["gratis","aj-gratis"],["paga","aj-paga"],
+                            ["xp","aj-xp"]]){
+    if($(id).value !== "") dados[campo] = Number($(id).value);
+  }
+  const r = await dev("ajustar_moedas", dados);
+  if(mostrar(r)) buscar(jogadorAtual.nome);
+};
+$("btn-remover-skin").onclick = async () => {
+  if(!exigirJogador() || !$("rem-skin").value) return;
+  if(!confirm("Remover " + $("rem-skin").value + " do cofre de " +
+              jogadorAtual.nome + "?")) return;
+  const r = await dev("remover_skin",
+    {nome: jogadorAtual.nome, skin_id: $("rem-skin").value});
+  if(mostrar(r)) buscar(jogadorAtual.nome);
+};
+$("btn-banir").onclick = async () => {
+  if(!exigirJogador()) return;
+  const tipo = $("ban-tipo").value;
+  if(!confirm("Banir " + jogadorAtual.nome + " (" + tipo + ")?")) return;
+  const r = await dev("banir", {nome: jogadorAtual.nome, tipo: tipo,
+    horas: Number($("ban-horas").value || 0),
+    motivo: $("ban-motivo").value});
+  if(mostrar(r)) buscar(jogadorAtual.nome);
+};
+$("btn-desbanir").onclick = async () => {
+  if(!exigirJogador()) return;
+  const r = await dev("desbanir", {nome: jogadorAtual.nome});
+  if(mostrar(r)) buscar(jogadorAtual.nome);
+};
+$("btn-correio").onclick = async () => {
+  const skins = [...document.querySelectorAll(".cor-skin:checked")]
+    .map(cx => cx.value);
+  const r = await dev("enviar_correio", {
+    categoria: $("cor-categoria").value,
+    destino: $("cor-destino").value.trim(),
+    titulo: $("cor-titulo").value, texto: $("cor-texto").value,
+    anexos: {gratis: Number($("cor-gratis").value || 0),
+             paga: Number($("cor-paga").value || 0),
+             xp: Number($("cor-xp").value || 0), skins: skins}});
+  mostrar(r);
+};
+$("btn-deletar").onclick = async () => {
+  if(!exigirJogador()) return;
+  const nome = jogadorAtual.nome;
+  if(prompt("Deletar a conta " + nome + " pra sempre? " +
+            "Digita o nick pra confirmar:") !== nome) return;
+  const r = await dev("deletar", {nome: nome, confirmar: true});
+  if(mostrar(r)){
+    jogadorAtual = null;
+    $("ficha").textContent = "Conta deletada.";
+  }
+};
+if(sessionStorage.getItem("dev_sessao")) abrirPainel();
+</script>
+</body>
+</html>
+"""
 
 
 async def main():
