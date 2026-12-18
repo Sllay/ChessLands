@@ -613,25 +613,51 @@ PECAS = ["rei", "dama", "torre", "bispo", "cavalo", "peao"]  # pack padrao
 # catalogo-loja.json ao lado deste servidor.py — ele e relido
 # quando o mtime muda, sem restart. Formato do arquivo:
 # {"itens": [{"id": "natal_rei", "ativo": false},
-#            {"id": "natal_dama", "preco_gratis": 250,
-#             "preco_paga": 25, "ordem": 1, "destaque": true}]}
+#            {"id": "natal_dama", "preco_gratis": 600,
+#             "preco_paga": 60, "ordem": 1, "destaque": true}]}
 # Entrada parcial mescla sobre a base pelo id; entrada nova
 # precisa dos campos completos. Compra valida por ESTE catalogo
 # (preco do cliente nunca e aceito; inativa = fora_da_loja).
 # Custo sempre em gratis; paga cobre PAGA_VALE_GRATIS cada e so
 # entra depois de esgotar o gratis (plano gratis-primeiro).
 PAGA_VALE_GRATIS = 10
+# Escala oficial de raridades (crescente): normal < verde <
+# azul < roxo < dourado < vermelho. Dourado/vermelho = bem
+# raros e caros (evento/sazonal). Natal e EVENTO dourado:
+# 50 paga por enquanto (500 gratis pelo equivalente 1:10);
+# pode aumentar depois so aqui / catalogo-loja.json, sem
+# atualizar o jogo. Aliases legados normalizam na leitura:
+# comum=normal, raro=azul, epico=roxo, lendario=dourado,
+# mitico=vermelho (inventario antigo nao migra).
+RARIDADES = ["normal", "verde", "azul", "roxo", "dourado",
+             "vermelho"]
+RARIDADE_ALIASES = {"comum": "normal", "common": "normal",
+                    "raro": "azul", "rara": "azul", "rare": "azul",
+                    "epico": "roxo", "épico": "roxo",
+                    "epica": "roxo", "épica": "roxo",
+                    "epic": "roxo", "lendario": "dourado",
+                    "lendário": "dourado", "lendaria": "dourado",
+                    "lendária": "dourado", "legendary": "dourado",
+                    "mitico": "vermelho", "mítico": "vermelho",
+                    "mitica": "vermelho", "mítica": "vermelho",
+                    "mythic": "vermelho"}
+
+def normalizar_raridade(valor):
+    texto = str(valor or "").strip().lower()
+    if texto in RARIDADES:
+        return texto
+    return RARIDADE_ALIASES.get(texto)
+
 SKINS_VENDA = {
     "natal_dama": {"nome": "Dama de Natal", "peca": "dama",
-                   "raridade": "epico", "pack": "natal",
-                   "preco_gratis": 300, "preco_paga": 30,
+                   "raridade": "dourado", "pack": "natal",
+                   "preco_gratis": 500, "preco_paga": 50,
                    "ativo": True, "ordem": 1, "destaque": True},
     "natal_rei": {"nome": "Rei de Natal", "peca": "rei",
-                  "raridade": "epico", "pack": "natal",
-                  "preco_gratis": 300, "preco_paga": 30,
+                  "raridade": "dourado", "pack": "natal",
+                  "preco_gratis": 500, "preco_paga": 50,
                   "ativo": True, "ordem": 2, "destaque": True},
 }
-RARIDADES = ["comum", "raro", "epico", "lendario"]
 SKIN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 ARQUIVO_CATALOGO_LOJA = Path(__file__).resolve().parent / "catalogo-loja.json"
 _catalogo_cache = {"mtime": None, "itens": None}
@@ -644,8 +670,8 @@ def _validar_item_loja(skin_id, item):
     nunca derruba o catalogo nem a compra das outras skins)."""
     if not SKIN_ID_RE.match(str(skin_id)) or not isinstance(item, dict):
         return None
-    if item.get("peca") not in PECAS \
-            or item.get("raridade") not in RARIDADES:
+    raridade = normalizar_raridade(item.get("raridade"))
+    if item.get("peca") not in PECAS or raridade is None:
         return None
     if not _inteiro_valido(item.get("preco_gratis")) \
             or not _inteiro_valido(item.get("preco_paga")):
@@ -657,7 +683,7 @@ def _validar_item_loja(skin_id, item):
         ordem = 999
     return {"id": str(skin_id),
             "nome": str(item.get("nome", skin_id))[:60],
-            "peca": item["peca"], "raridade": item["raridade"],
+            "peca": item["peca"], "raridade": raridade,
             "pack": str(item.get("pack", ""))[:40],
             "preco_gratis": int(item["preco_gratis"]),
             "preco_paga": int(item["preco_paga"]),
