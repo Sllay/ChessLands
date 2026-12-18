@@ -66,6 +66,16 @@
 # partida comecada) = derrota de quem saiu, vitoria de quem ficou,
 # pontos calculados das capturas ate ali (partida curta rende
 # pouco por construcao: base tem piso, bonus zero sem captura).
+#
+# Migracao de conta local (convidado criado offline/sem servico de
+# contas, so neste aparelho): {"tipo":"migrar_local","token":..,
+# "gratis":N,"xp":N} -> {"tipo":"migracao",...}. O cliente primeiro
+# registra de verdade no Firebase (anonimo, mesmo nome/genero, via
+# ponte JS) e so entao pede a migracao com o ID token. Saldo local
+# e relato do cliente (editavel!), por isso: teto duro (gratis/xp),
+# paga NUNCA migra (local nunca ganhou paga de verdade), uma vez
+# so por uid (transacao deterministica) e so pra carteira nova/
+# zerada — carteira com saldo nao e sobrescrita nem somada.
 import asyncio, base64, hashlib, json, mimetypes, os, re, secrets
 import threading, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timezone
@@ -319,6 +329,32 @@ async def tratar(ws):
                 else:
                     await _recompensar(ws, uid, partida_id, "bot",
                                        resultado, dificuldade)
+            elif tipo == "migrar_local":
+                # Migracao do saldo local nao-verificado (conta que
+                # nasceu offline). Token exigido NA mensagem; valores
+                # sao relato do cliente, teto/idempotencia em
+                # migrar_local(). Paga nao migra nunca.
+                identidade = await asyncio.to_thread(
+                    validar_identidade, dados.get("token", ""))
+                if not identidade:
+                    await enviar(ws, {"tipo": "migracao", "ok": False,
+                        "motivo": "sem_login", "gratis_delta": 0,
+                        "xp_delta": 0, "carteira": None})
+                else:
+                    uid = identidade["uid"]
+                    estado["provedor"] = identidade["provedor"]
+                    gratis_local = dados.get("gratis")
+                    xp_local = dados.get("xp")
+                    if type(gratis_local) is not int \
+                            or type(xp_local) is not int:
+                        await enviar(ws, {"tipo": "migracao", "ok": False,
+                            "motivo": "valores_invalidos",
+                            "gratis_delta": 0, "xp_delta": 0,
+                            "carteira": None})
+                    else:
+                        r = await asyncio.to_thread(
+                            migrar_local, uid, gratis_local, xp_local)
+                        await enviar(ws, {"tipo": "migracao", **r})
             elif tipo == "comprar_skin":
                 # Loja: token no pedido ou conta ja autenticada nesta
                 # conexao. Preco/saldo/posse decidem no servidor
@@ -1080,6 +1116,102 @@ def comprar(uid, skin_id):
         print("comprar falhou:", type(e).__name__, e)
         return {"ok": False, "motivo": "backend_indisponivel",
                 "gratis_delta": 0, "paga_delta": 0, "carteira": None}
+
+# --- Migracao de conta local (convidado so neste aparelho) ---
+# O saldo local e relato do cliente (arquivo editavel): teto duro
+# compativel com o que o bot rende de verdade (max ~200 gratis e
+# ~250 xp/dia no teto de 10 partidas) por alguns dias de jogo, e
+# paga NUNCA migra (moeda paga local nunca foi comprada de verdade).
+# Uma vez so por uid e so pra carteira nova/zerada: quem ja tem
+# saldo verificado nao soma relato local por cima.
+MIGRACAO_GRATIS_TETO = 1000
+MIGRACAO_XP_TETO = 2000
+
+def id_transacao_migracao(uid):
+    return hashlib.sha256(f"{uid}:migracao_local".encode()).hexdigest()[:40]
+
+def decidir_migracao(carteira, tx_existe, gratis_local, xp_local, agora):
+    """Puro/testavel: (motivo_recusa|None, nova_carteira, gratis, xp).
+    carteira = dict atual ou None. Valores locais fora da faixa sao
+    cortados no teto (nunca recusam a migracao inteira por isso)."""
+    if tx_existe:
+        return "ja_migrado", carteira, 0, 0
+    if carteira and (int(carteira.get("gratis", 0)) > 0
+                     or int(carteira.get("paga", 0)) > 0
+                     or int(carteira.get("xp", 0)) > 0):
+        return "carteira_existente", carteira, 0, 0
+    gratis = max(0, min(MIGRACAO_GRATIS_TETO, int(gratis_local)))
+    xp = max(0, min(MIGRACAO_XP_TETO, int(xp_local)))
+    nova = {"gratis": gratis, "paga": 0, "xp": xp,
+            "dia": _dia_utc(agora), "bot_hoje": 0,
+            "online_hoje": 0, "ultimo_bot_em": 0}
+    if carteira:  # zerada mas existe (garantir_conta): preserva dia/tetos
+        for k in ("dia", "bot_hoje", "online_hoje", "ultimo_bot_em"):
+            if k in carteira:
+                nova[k] = carteira[k]
+    return None, nova, gratis, xp
+
+def _migrar_firestore(sa, uid, gratis_local, xp_local, agora):
+    tx_id = id_transacao_migracao(uid)
+    base = f"projects/{PROJETO_FIREBASE}/databases/(default)/documents"
+    nome_carteira = f"{base}/carteiras/{uid}"
+    nome_tx = f"{base}/transacoes/{tx_id}"
+    for _tentativa in range(3):
+        status, dados = _fs(sa, "POST", ":beginTransaction",
+                            {"options": {"readWrite": {}}})
+        if status != 200:
+            raise RuntimeError(f"beginTransaction {status}")
+        tx = dados["transaction"]
+        q = "?transaction=" + urllib.parse.quote(tx)
+        s_c, doc_c = _fs(sa, "GET", f"/carteiras/{uid}{q}")
+        s_t, _doc_t = _fs(sa, "GET", f"/transacoes/{tx_id}{q}")
+        _s_i, dados_i = _fs(sa, "GET", f"/inventarios/{uid}/skins{q}")
+        existentes = [_ler_campos(d) for d in dados_i.get("documents", [])]
+        carteira = _ler_campos(doc_c) if s_c == 200 else None
+        motivo, nova, gratis, xp = decidir_migracao(
+            carteira, s_t == 200, gratis_local, xp_local, agora)
+        if motivo:
+            _fs(sa, "POST", ":rollback", {"transaction": tx})
+            return {"ok": motivo == "ja_migrado", "motivo": motivo,
+                    "gratis_delta": 0, "xp_delta": 0,
+                    "carteira": carteira_publica(carteira)}
+        carimbo = datetime.fromtimestamp(
+            agora, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        campos = _campos(dict(nova, versao=1))
+        campos["atualizado_em"] = {"timestampValue": carimbo}
+        campos_tx = _campos({"uid": uid, "tipo": "migracao_local",
+                             "origem": "conta_local", "partida_id": "",
+                             "gratis_delta": gratis, "paga_delta": 0,
+                             "xp_delta": xp})
+        campos_tx["criado_em"] = {"timestampValue": carimbo}
+        writes = [
+            {"update": {"name": nome_carteira, "fields": campos}},
+            {"update": {"name": nome_tx, "fields": campos_tx},
+             "currentDocument": {"exists": False}}]
+        writes += _writes_padrao(uid, existentes, agora)
+        status, _ = _fs(sa, "POST", ":commit",
+                        {"transaction": tx, "writes": writes})
+        if status == 200:
+            return {"ok": True, "motivo": "", "gratis_delta": gratis,
+                    "xp_delta": xp, "carteira": carteira_publica(nova)}
+    return {"ok": False, "motivo": "conflito", "gratis_delta": 0,
+            "xp_delta": 0, "carteira": None}
+
+def migrar_local(uid, gratis_local, xp_local):
+    """Migra o saldo local pra carteira verificada (sincrono; chamar
+    via asyncio.to_thread). Sem service account: nada migra e o
+    cliente mantem o pendente pra tentar de novo."""
+    sa = _service_account()
+    if sa is None:
+        return {"ok": False, "motivo": "backend_nao_configurado",
+                "gratis_delta": 0, "xp_delta": 0, "carteira": None}
+    try:
+        return _migrar_firestore(sa, uid, gratis_local, xp_local,
+                                 time.time())
+    except Exception as e:
+        print("migrar_local falhou:", type(e).__name__, e)
+        return {"ok": False, "motivo": "backend_indisponivel",
+                "gratis_delta": 0, "xp_delta": 0, "carteira": None}
 
 # ================= Ranqueada: patentes, pontos, fila =================
 # So conta Google (provedor do ID token). Servidor autoritativo:
