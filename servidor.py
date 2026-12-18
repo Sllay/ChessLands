@@ -103,8 +103,9 @@
 # abaixo. Resumo: presenca via autenticar com nome/genero, acoes via
 # {"tipo":"sistema",...}, push pra conexao de presenca, painel em
 # GET /dev com API dev por WebSocket (chave CHESSLANDS_DEV_CHAVE).
-import asyncio, base64, hashlib, hmac, json, mimetypes, os, random, re, secrets, signal
+import asyncio, base64, contextlib, copy, hashlib, hmac, http.client, json, mimetypes, os, random, re, secrets, signal
 import threading, time, urllib.error, urllib.parse, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -333,7 +334,10 @@ async def tratar(ws):
     # branch que muda estado cai no fim do laco, sem continue).
     estado = {"codigo": None, "cor": None, "uid": None, "provedor": "",
               "nome": "", "genero": "M", "presenca": False,
-              "dev_tentativas": []}
+              "dev_tentativas": [],
+              # Teto de leituras sistema simultaneas nesta conexao
+              # (mutacoes serializam por uid, ver _tratar_sistema).
+              "_sem_leitura": asyncio.Semaphore(8)}
     conexoes[ws] = estado
     codigo = None
     cor = None  # True = brancas, False = pretas
@@ -342,6 +346,7 @@ async def tratar(ws):
     try:
         async for msg in ws:
             codigo, cor, uid = estado["codigo"], estado["cor"], estado["uid"]
+            inicio = (codigo, cor, uid)
             agora = time.monotonic()
             tempos = [t for t in tempos if agora - t < RATE_JANELA]
             if len(tempos) >= RATE_MAX:
@@ -433,17 +438,22 @@ async def tratar(ws):
                     codigo = alvo
                     sala["jogadores"][livre] = ws
                     perfil_entra = perfil_de(dados)
-                    sala["perfis"][livre] = await asyncio.to_thread(
-                        _perfil_publico_sync, uid, perfil_entra["nome"],
-                        perfil_entra["genero"])
                     sala["uids"][livre] = uid
                     sala.setdefault("provedores", ["", ""])
                     sala["provedores"][livre] = estado.get("provedor", "")
                     outro = 1 - livre
                     base = sala["perfis"][outro] or perfil_entra
-                    sala["perfis"][outro] = await asyncio.to_thread(
-                        _perfil_publico_sync, sala["uids"][outro],
-                        base["nome"], base["genero"])
+                    # Os dois perfis publicos em paralelo (cache +
+                    # batchGet dentro de _perfil_publico_sync).
+                    (sala["perfis"][livre],
+                     sala["perfis"][outro]) = await asyncio.gather(
+                        asyncio.to_thread(
+                            _perfil_publico_sync, uid,
+                            perfil_entra["nome"],
+                            perfil_entra["genero"]),
+                        asyncio.to_thread(
+                            _perfil_publico_sync, sala["uids"][outro],
+                            base["nome"], base["genero"]))
                     sala["iniciou"] = True
                     cor = livre == 0
                     await enviar(ws, {"tipo": "sala", "codigo": codigo,
@@ -495,6 +505,10 @@ async def tratar(ws):
                         asyncio.to_thread(garantir_conta, uid))
                     await enviar(ws, {"tipo": "autenticado", "ok": True,
                         "banido": False, "mensagem": ""})
+                    # Resumo (pedidos/correio) assincrono, DEPOIS do
+                    # autenticado: badge do lobby sem atrasar login.
+                    asyncio.create_task(
+                        _enviar_resumo_sistemas(ws, uid))
             elif tipo == "recompensa_bot":
                 # Relato do cliente (partida local): exige conta e
                 # partida minima; teto/cooldown/idempotencia em
@@ -713,11 +727,15 @@ async def tratar(ws):
                 codigo, cor, uid = (estado["codigo"], estado["cor"],
                                     estado["uid"])
             elif tipo == "sistema":
-                await _tratar_sistema(ws, estado, dados)
-                # amigo_aceitar_convite pode ter virado esta conexao
-                # (e a do amigo) em conexao de partida.
-                codigo, cor, uid = (estado["codigo"], estado["cor"],
-                                    estado["uid"])
+                # Concorrente: leitura sistema nao espera mutacao/
+                # heartbeat (nem trava lance/fila desta conexao).
+                # Mutacoes do mesmo uid serializam em
+                # _tratar_sistema; amigo_aceitar_convite mexe no
+                # estado (codigo/cor/uid) de dentro da tarefa, e o
+                # write-back no fim do laco so grava o que ESTA
+                # mensagem mudou, sem apagar o que a tarefa gravou.
+                asyncio.create_task(
+                    _sistema_na_conexao(ws, estado, dados))
             elif tipo == "dev":
                 await _tratar_dev(ws, estado, dados)
             elif tipo == "lance" and codigo in salas:
@@ -733,7 +751,15 @@ async def tratar(ws):
                     if erro:
                         await enviar(ws, {"tipo": "erro",
                                           "mensagem": erro})
-            estado.update(codigo=codigo, cor=cor, uid=uid)
+            # So grava de volta o que esta mensagem mudou: tarefa
+            # sistema concorrente pode ter atualizado codigo/cor/
+            # uid no estado (convite aceito, token) entretanto.
+            for campo, valor, antes in (
+                    ("codigo", codigo, inicio[0]),
+                    ("cor", cor, inicio[1]),
+                    ("uid", uid, inicio[2])):
+                if valor != antes:
+                    estado[campo] = valor
     except websockets.ConnectionClosed:
         pass
     finally:
@@ -1200,16 +1226,143 @@ def validar_id_token(token):
 # /etc/secrets/firebase-service-account.json (o caminho que o dono
 # usa: nao cola JSON em variavel pelo navegador). Nunca no repo/chat.
 _sa_cache = {"token": "", "expira": 0}
+_sa_lock = threading.Lock()
+_sa_doc_cache = {"chave": None, "dados": None}
 _memoria = {"tx": set(), "carteiras": {}}
 _memoria_lock = threading.Lock()
 _FS_BASE = (f"https://firestore.googleapis.com/v1/projects/"
             f"{PROJETO_FIREBASE}/databases/(default)/documents")
+_FS_CAMINHO = (f"/v1/projects/{PROJETO_FIREBASE}"
+               f"/databases/(default)/documents")
 _CAMINHO_SERVICE_ACCOUNT_SECRET = Path(
     "/etc/secrets/firebase-service-account.json")
 
+# --- Caches em memoria (TTL + invalidacao por escrita) ---
+# O Firestore fica em southamerica-east1 e o Render em Oregon:
+# cada chamada e um round trip longo, entao leitura repetida de
+# dado que so o servidor escreve sai da memoria. Toda escrita do
+# servidor passa por _invalidar_caches(writes) no commit, o que
+# derruba a entrada afetada na hora; o TTL so limita o estrago de
+# escrita externa (registro de nick/perfil pelo cliente) e de
+# processo reiniciado. Banimento TTL curto de proposito.
+CACHE_BAN_TTL = 25.0
+CACHE_NICK_TTL = 300.0
+CACHE_PERFIL_REG_TTL = 180.0
+CACHE_PERFIL_PUB_TTL = 60.0
+CACHE_AMIGOS_TTL = 30.0
+CACHE_CORREIO_TTL = 30.0
+CACHE_HEARTBEAT_TTL = 600.0
+CACHE_CONTA_GARANTIDA_TTL = 3600.0
+_cache_lock = threading.Lock()
+_cache_ban = {}            # uid -> (expira, doc|None)
+_cache_nick = {}           # nick minusculo -> (expira, (uid,nome,genero))
+_cache_perfil_reg = {}     # uid -> (expira, campos de perfis/{uid})
+_cache_perfil_pub = {}     # uid -> (expira, {xp,pontos,skins})
+_cache_amigos = {}         # uid -> (expira, (amigos, pedidos) crus)
+_cache_correio = {}        # uid -> (expira, (itens, nao_lidos))
+_cache_heartbeat = {}      # uid -> {dia,tempo,em,em_partida,exp}
+_cache_conta_garantida = {}  # uid -> expira
+_CACHE_MISS = object()
+
+def _cache_pegar(cache, chave):
+    """Valor cacheado (copia) ou _CACHE_MISS se ausente/expirado."""
+    agora = time.monotonic()
+    with _cache_lock:
+        entrada = cache.get(chave)
+        if entrada is None:
+            return _CACHE_MISS
+        if entrada[0] <= agora:
+            cache.pop(chave, None)
+            return _CACHE_MISS
+        return copy.deepcopy(entrada[1])
+
+def _cache_guardar(cache, chave, valor, ttl):
+    with _cache_lock:
+        # Teto simples: cache nao vira vazamento de memoria.
+        if len(cache) > 20000:
+            cache.clear()
+        cache[chave] = (time.monotonic() + ttl,
+                        copy.deepcopy(valor))
+
+def _cache_apagar(cache, *chaves):
+    with _cache_lock:
+        for chave in chaves:
+            cache.pop(chave, None)
+
+def _invalidar_caches(writes):
+    """Derruba entradas de cache dos documentos escritos/apagados
+    num commit (writes no formato REST). Chamado em TODO commit
+    bem-sucedido do servidor: e o que mantem ban/nick/perfil/
+    amigos/correio coerentes sem esperar o TTL."""
+    for w in writes or []:
+        nome = w.get("delete") or (w.get("update") or {}).get(
+            "name", "")
+        caminho = nome.split("/documents/", 1)[-1]
+        seg = caminho.split("/")
+        if len(seg) < 2:
+            continue
+        colecao, chave = seg[0], seg[1]
+        if colecao == "banimentos":
+            _cache_apagar(_cache_ban, chave)
+        elif colecao == "nomes":
+            _cache_apagar(_cache_nick, chave)
+        elif colecao == "perfis":
+            _cache_apagar(_cache_perfil_reg, chave)
+        elif colecao in ("carteiras", "ranqueada", "inventarios"):
+            _cache_apagar(_cache_perfil_pub, chave)
+            if "delete" in w:
+                _cache_apagar(_cache_conta_garantida, chave)
+        elif colecao in ("amizades", "pedidos"):
+            _cache_apagar(_cache_amigos, chave)
+        elif colecao in ("correio", "correio_estado"):
+            _cache_apagar(_cache_correio, chave)
+        elif colecao == "correio_global":
+            with _cache_lock:
+                _cache_correio.clear()
+        elif colecao == "progresso" and "delete" in w:
+            with _cache_lock:
+                _cache_heartbeat.pop(chave, None)
+
+# Leituras independentes em paralelo (threads persistentes: a
+# conexao HTTPS keep-alive e thread-local e sobrevive entre
+# chamadas). Chamada aninhada de dentro do pool roda sequencial
+# pra nunca travar o pool esperando ele mesmo.
+_pool_fs = ThreadPoolExecutor(max_workers=12,
+                              thread_name_prefix="fs-paralelo")
+
+def _paralelo(funcoes):
+    """Executa callables sem argumento em paralelo e devolve os
+    resultados na ordem. Erro da primeira que falhar propaga."""
+    funcoes = list(funcoes)
+    if len(funcoes) <= 1 or threading.current_thread().name \
+            .startswith("fs-paralelo"):
+        return [f() for f in funcoes]
+    futuros = [_pool_fs.submit(f) for f in funcoes]
+    return [f.result() for f in futuros]
+
 def _service_account():
-    bruto = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "")
-    if not bruto:
+    """Service account parseada, cacheada: reler arquivo+JSON a
+    cada chamada era custo puro. A chave do cache e o hash da
+    variavel ou (mtime,tamanho) do Secret File, entao trocar a
+    credencial no Render entra sem reiniciar o processo."""
+    bruto_env = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "")
+    if bruto_env:
+        chave = ("env", hashlib.sha256(
+            bruto_env.encode()).hexdigest())
+        bruto = bruto_env
+    else:
+        try:
+            st = _CAMINHO_SERVICE_ACCOUNT_SECRET.stat()
+        except OSError:
+            with _cache_lock:
+                _sa_doc_cache.update(chave=None, dados=None)
+            return None
+        chave = ("arq", st.st_mtime_ns, st.st_size)
+        bruto = None
+    with _cache_lock:
+        if _sa_doc_cache["chave"] == chave:
+            return _sa_doc_cache["dados"]
+    if bruto is None:
         try:
             bruto = _CAMINHO_SERVICE_ACCOUNT_SECRET.read_text(
                 encoding="utf-8")
@@ -1218,52 +1371,119 @@ def _service_account():
     try:
         dados = json.loads(bruto)
     except ValueError:
-        return None
-    if not isinstance(dados, dict):
-        return None
-    return dados if dados.get("client_email") \
-        and dados.get("private_key") else None
+        dados = None
+    if not isinstance(dados, dict) or not dados.get("client_email") \
+            or not dados.get("private_key"):
+        dados = None
+    with _cache_lock:
+        _sa_doc_cache.update(chave=chave, dados=dados)
+    return dados
+
+# --- HTTPS com keep-alive (thread-local) ---
+# Antes cada _fs era um urllib novo: TCP+TLS handshake inteiro
+# por chamada (Oregon -> Firestore). Agora a conexao vive na
+# thread e e reusada; se o servidor fechou a ociosa, a primeira
+# falha numa conexao reusada reconecta e repete uma vez.
+_http_local = threading.local()
+_HTTP_TIMEOUT = 10  # s; era 15 no urllib, round trip normal << isso
+
+def _conexao_https(host):
+    conns = getattr(_http_local, "conns", None)
+    if conns is None:
+        conns = _http_local.conns = {}
+    conn = conns.get(host)
+    if conn is not None:
+        return conn, True
+    conn = http.client.HTTPSConnection(host, timeout=_HTTP_TIMEOUT)
+    conns[host] = conn
+    return conn, False
+
+def _fechar_https(host):
+    conns = getattr(_http_local, "conns", None) or {}
+    conn = conns.pop(host, None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+def _https_json(host, metodo, caminho, corpo_bytes, cabecalhos):
+    """(status, json) reusando a conexao da thread. Erro HTTP
+    vira status (como antes); erro de rede numa conexao reusada
+    (fechada por ociosidade) reconecta e tenta de novo uma vez;
+    em conexao nova propaga."""
+    for tentativa in range(2):
+        conn, reusada = _conexao_https(host)
+        try:
+            conn.request(metodo, caminho, body=corpo_bytes,
+                         headers=cabecalhos)
+            resp = conn.getresponse()
+            bruto = resp.read()
+            status = resp.status
+            if resp.will_close:
+                _fechar_https(host)
+        except (http.client.HTTPException, OSError):
+            _fechar_https(host)
+            if reusada and tentativa == 0:
+                continue
+            raise
+        try:
+            return status, json.loads(bruto or b"{}")
+        except ValueError:
+            return status, {}
 
 def _token_acesso(sa):
     agora = int(time.time())
     if _sa_cache["token"] and agora < _sa_cache["expira"] - 60:
         return _sa_cache["token"]
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import padding
-    def seg(obj):
-        return base64.urlsafe_b64encode(
-            json.dumps(obj, separators=(",", ":")).encode()).rstrip(b"=").decode()
-    cab = seg({"alg": "RS256", "typ": "JWT"})
-    corpo = seg({"iss": sa["client_email"], "sub": sa["client_email"],
-                 "aud": "https://oauth2.googleapis.com/token",
-                 "scope": "https://www.googleapis.com/auth/datastore",
-                 "iat": agora, "exp": agora + 3600})
-    chave = serialization.load_pem_private_key(sa["private_key"].encode(), None)
-    assinatura = chave.sign(f"{cab}.{corpo}".encode(),
-                            padding.PKCS1v15(), hashes.SHA256())
-    jwt = f"{cab}.{corpo}." + base64.urlsafe_b64encode(assinatura).rstrip(b"=").decode()
-    pedido = urllib.request.Request(
-        "https://oauth2.googleapis.com/token",
-        data=urllib.parse.urlencode({
-            "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
-            "assertion": jwt}).encode())
-    with urllib.request.urlopen(pedido, timeout=15) as resp:
-        dados = json.loads(resp.read())
-    _sa_cache.update(token=dados["access_token"],
-                     expira=agora + int(dados.get("expires_in", 3600)))
-    return _sa_cache["token"]
+    with _sa_lock:  # uma thread renova, as outras esperam o token
+        agora = int(time.time())
+        if _sa_cache["token"] and agora < _sa_cache["expira"] - 60:
+            return _sa_cache["token"]
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding
+        def seg(obj):
+            return base64.urlsafe_b64encode(
+                json.dumps(obj, separators=(",", ":")).encode()).rstrip(b"=").decode()
+        cab = seg({"alg": "RS256", "typ": "JWT"})
+        corpo = seg({"iss": sa["client_email"], "sub": sa["client_email"],
+                     "aud": "https://oauth2.googleapis.com/token",
+                     "scope": "https://www.googleapis.com/auth/datastore",
+                     "iat": agora, "exp": agora + 3600})
+        chave = serialization.load_pem_private_key(sa["private_key"].encode(), None)
+        assinatura = chave.sign(f"{cab}.{corpo}".encode(),
+                                padding.PKCS1v15(), hashes.SHA256())
+        jwt = f"{cab}.{corpo}." + base64.urlsafe_b64encode(assinatura).rstrip(b"=").decode()
+        status, dados = _https_json(
+            "oauth2.googleapis.com", "POST", "/token",
+            urllib.parse.urlencode({
+                "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                "assertion": jwt}).encode(),
+            {"Content-Type": "application/x-www-form-urlencoded"})
+        if status != 200 or not dados.get("access_token"):
+            raise RuntimeError(f"token oauth {status}")
+        _sa_cache.update(token=dados["access_token"],
+                         expira=agora + int(dados.get("expires_in", 3600)))
+        return _sa_cache["token"]
 
 def _fs(sa, metodo, caminho, corpo=None):
-    pedido = urllib.request.Request(
-        _FS_BASE + caminho, method=metodo,
-        data=json.dumps(corpo).encode() if corpo is not None else None,
-        headers={"Authorization": f"Bearer {_token_acesso(sa)}",
-                 "Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(pedido, timeout=15) as resp:
-            return resp.status, json.loads(resp.read() or b"{}")
-    except urllib.error.HTTPError as e:
-        return e.code, {}
+    """Uma chamada REST ao Firestore: (status, json). Mesma
+    assinatura/retorno de sempre (testes substituem esta funcao);
+    por dentro reusa conexao HTTPS keep-alive da thread e, num
+    401 (token vencido/revogado), renova o token e repete uma vez."""
+    corpo_bytes = json.dumps(corpo).encode() \
+        if corpo is not None else None
+    for tentativa in range(2):
+        status, dados = _https_json(
+            "firestore.googleapis.com", metodo, _FS_CAMINHO + caminho,
+            corpo_bytes,
+            {"Authorization": f"Bearer {_token_acesso(sa)}",
+             "Content-Type": "application/json"})
+        if status == 401 and tentativa == 0:
+            with _sa_lock:
+                _sa_cache.update(token="", expira=0)
+            continue
+        return status, dados
 
 def _valor_campo(v):
     # Python -> valor Firestore REST (bool antes de int: bool e int).
@@ -1318,14 +1538,20 @@ def _creditar_firestore(sa, uid, partida_id, origem, resultado, dificuldade, ago
             raise RuntimeError(f"beginTransaction {status}")
         tx = dados["transaction"]
         q = "?transaction=" + urllib.parse.quote(tx)
-        s_c, doc_c = _fs(sa, "GET", f"/carteiras/{uid}{q}")
-        s_t, _doc_t = _fs(sa, "GET", f"/transacoes/{tx_id}{q}")
-        _s_i, dados_i = _fs(sa, "GET", f"/inventarios/{uid}/skins{q}")
-        s_r, doc_r = _fs(sa, "GET", f"/ranqueada/{uid}{q}")
+        # batchGet (carteira+tx+ranqueada numa chamada) em paralelo
+        # com a listagem do inventario: 2 round trips de leitura.
+        docs, (_s_i, dados_i) = _paralelo([
+            lambda: _ler_varios_bruto(sa, [
+                f"carteiras/{uid}", f"transacoes/{tx_id}",
+                f"ranqueada/{uid}"], tx),
+            lambda: _fs(sa, "GET", f"/inventarios/{uid}/skins{q}")])
         existentes = [_ler_campos(d) for d in dados_i.get("documents", [])]
-        carteira = _ler_campos(doc_c) if s_c == 200 else None
+        bruto_c = docs[f"carteiras/{uid}"]
+        carteira = _ler_campos({"fields": bruto_c}) \
+            if bruto_c is not None else None
         motivo, nova, gratis, xp = decidir_credito(
-            carteira, s_t == 200, origem, resultado, dificuldade, agora)
+            carteira, docs[f"transacoes/{tx_id}"] is not None,
+            origem, resultado, dificuldade, agora)
         if motivo:
             _fs(sa, "POST", ":rollback", {"transaction": tx})
             return {"creditado": False, "motivo": motivo,
@@ -1348,13 +1574,13 @@ def _creditar_firestore(sa, uid, partida_id, origem, resultado, dificuldade, ago
              "currentDocument": {"exists": False}}]
         writes += _writes_padrao(uid, existentes, agora)
         snapshot = _write_snapshot_ranqueada(
-            uid, doc_r.get("fields") if s_r == 200 else None,
-            nova["xp"], agora)
+            uid, docs[f"ranqueada/{uid}"], nova["xp"], agora)
         if snapshot:
             writes.append(snapshot)
         status, _ = _fs(sa, "POST", ":commit",
                         {"transaction": tx, "writes": writes})
         if status == 200:
+            _invalidar_caches(writes)
             return {"creditado": True, "motivo": "", "gratis_delta": gratis,
                     "xp_delta": xp, "carteira": carteira_publica(nova)}
         # 409 = transacao abortada ou tx ja existia (corrida): reler
@@ -1390,19 +1616,26 @@ def _writes_padrao(uid, existentes, agora):
 def garantir_conta(uid):
     """Cria carteira zerada + pack padrao equipado se faltarem
     (idempotente, create-only). Chamado ao autenticar; sem service
-    account nao faz nada (cliente garante o padrao na leitura)."""
+    account nao faz nada (cliente garante o padrao na leitura).
+    Conta ja garantida neste processo nao relê o Firestore a cada
+    reconexao (cache; delecao da conta derruba a entrada)."""
     sa = _service_account()
     if sa is None or not uid:
         return False
+    with _cache_lock:
+        if _cache_conta_garantida.get(uid, 0) > time.monotonic():
+            return True
     agora = time.time()
     try:
         for _ in range(2):
-            s_c, _ = _fs(sa, "GET", f"/carteiras/{uid}")
-            s_i, dados_i = _fs(sa, "GET", f"/inventarios/{uid}/skins")
+            docs, (_s_i, dados_i) = _paralelo([
+                lambda: _ler_varios_bruto(sa, [f"carteiras/{uid}"]),
+                lambda: _fs(sa, "GET",
+                            f"/inventarios/{uid}/skins")])
             existentes = [_ler_campos(d)
                           for d in dados_i.get("documents", [])]
             writes = _writes_padrao(uid, existentes, agora)
-            if s_c != 200:
+            if docs[f"carteiras/{uid}"] is None:
                 carimbo = datetime.fromtimestamp(
                     agora, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 campos = _campos({"gratis": 0, "paga": 0, "xp": 0,
@@ -1417,9 +1650,16 @@ def garantir_conta(uid):
                                "fields": campos},
                     "currentDocument": {"exists": False}})
             if not writes:
+                with _cache_lock:
+                    _cache_conta_garantida[uid] = \
+                        time.monotonic() + CACHE_CONTA_GARANTIDA_TTL
                 return True
             status, _ = _fs(sa, "POST", ":commit", {"writes": writes})
             if status == 200:
+                _invalidar_caches(writes)
+                with _cache_lock:
+                    _cache_conta_garantida[uid] = \
+                        time.monotonic() + CACHE_CONTA_GARANTIDA_TTL
                 return True
         return False
     except Exception as e:
@@ -1468,17 +1708,22 @@ def _comprar_firestore(sa, uid, skin_id, skin, agora, moeda=""):
             raise RuntimeError(f"beginTransaction {status}")
         tx = dados["transaction"]
         q = "?transaction=" + urllib.parse.quote(tx)
-        s_c, doc_c = _fs(sa, "GET", f"/carteiras/{uid}{q}")
-        s_s, _doc_s = _fs(sa, "GET", f"/inventarios/{uid}/skins/{skin_id}{q}")
-        s_t, _doc_t = _fs(sa, "GET", f"/transacoes/{tx_id}{q}")
-        s_r, doc_r = _fs(sa, "GET", f"/ranqueada/{uid}{q}")
-        _s_i, dados_i = _fs(sa, "GET", f"/inventarios/{uid}/skins{q}")
+        docs, (_s_i, dados_i) = _paralelo([
+            lambda: _ler_varios_bruto(sa, [
+                f"carteiras/{uid}",
+                f"inventarios/{uid}/skins/{skin_id}",
+                f"transacoes/{tx_id}", f"ranqueada/{uid}"], tx),
+            lambda: _fs(sa, "GET", f"/inventarios/{uid}/skins{q}")])
         existentes = [_ler_campos(d) for d in dados_i.get("documents", [])]
-        carteira = _ler_campos(doc_c) if s_c == 200 else None
+        bruto_c = docs[f"carteiras/{uid}"]
+        carteira = _ler_campos({"fields": bruto_c}) \
+            if bruto_c is not None else None
         # tx de compra ja existe = ja comprou (mesmo se o doc da
         # skin sumisse): idempotente, nao cobra de novo.
         motivo, nova, usar_gratis, usar_paga = decidir_compra(
-            carteira, s_s == 200 or s_t == 200, skin, moeda)
+            carteira,
+            docs[f"inventarios/{uid}/skins/{skin_id}"] is not None
+            or docs[f"transacoes/{tx_id}"] is not None, skin, moeda)
         if motivo:
             _fs(sa, "POST", ":rollback", {"transaction": tx})
             return {"ok": False, "motivo": motivo, "gratis_delta": 0,
@@ -1510,13 +1755,13 @@ def _comprar_firestore(sa, uid, skin_id, skin, agora, moeda=""):
              "currentDocument": {"exists": False}}]
         writes += _writes_padrao(uid, existentes, agora)
         snapshot = _write_snapshot_ranqueada(
-            uid, doc_r.get("fields") if s_r == 200 else None,
-            nova["xp"], agora)
+            uid, docs[f"ranqueada/{uid}"], nova["xp"], agora)
         if snapshot:
             writes.append(snapshot)
         status, _ = _fs(sa, "POST", ":commit",
                         {"transaction": tx, "writes": writes})
         if status == 200:
+            _invalidar_caches(writes)
             return {"ok": True, "motivo": "",
                     "gratis_delta": -usar_gratis,
                     "paga_delta": -usar_paga,
@@ -1596,13 +1841,17 @@ def _migrar_firestore(sa, uid, gratis_local, xp_local, agora):
             raise RuntimeError(f"beginTransaction {status}")
         tx = dados["transaction"]
         q = "?transaction=" + urllib.parse.quote(tx)
-        s_c, doc_c = _fs(sa, "GET", f"/carteiras/{uid}{q}")
-        s_t, _doc_t = _fs(sa, "GET", f"/transacoes/{tx_id}{q}")
-        _s_i, dados_i = _fs(sa, "GET", f"/inventarios/{uid}/skins{q}")
+        docs, (_s_i, dados_i) = _paralelo([
+            lambda: _ler_varios_bruto(sa, [
+                f"carteiras/{uid}", f"transacoes/{tx_id}"], tx),
+            lambda: _fs(sa, "GET", f"/inventarios/{uid}/skins{q}")])
         existentes = [_ler_campos(d) for d in dados_i.get("documents", [])]
-        carteira = _ler_campos(doc_c) if s_c == 200 else None
+        bruto_c = docs[f"carteiras/{uid}"]
+        carteira = _ler_campos({"fields": bruto_c}) \
+            if bruto_c is not None else None
         motivo, nova, gratis, xp = decidir_migracao(
-            carteira, s_t == 200, gratis_local, xp_local, agora)
+            carteira, docs[f"transacoes/{tx_id}"] is not None,
+            gratis_local, xp_local, agora)
         if motivo:
             _fs(sa, "POST", ":rollback", {"transaction": tx})
             return {"ok": motivo == "ja_migrado", "motivo": motivo,
@@ -1625,6 +1874,7 @@ def _migrar_firestore(sa, uid, gratis_local, xp_local, agora):
         status, _ = _fs(sa, "POST", ":commit",
                         {"transaction": tx, "writes": writes})
         if status == 200:
+            _invalidar_caches(writes)
             return {"ok": True, "motivo": "", "gratis_delta": gratis,
                     "xp_delta": xp, "carteira": carteira_publica(nova)}
     return {"ok": False, "motivo": "conflito", "gratis_delta": 0,
@@ -1840,24 +2090,28 @@ def _creditar_ranqueada_firestore(sa, uid, partida_id, perfil_fila,
         if status != 200:
             raise RuntimeError(f"beginTransaction {status}")
         tx = dados["transaction"]
-        q = "?transaction=" + urllib.parse.quote(tx)
-        s_r, doc_r = _fs(sa, "GET", f"/ranqueada/{uid}{q}")
-        s_t, _doc_t = _fs(sa, "GET", f"/transacoes/{tx_id}{q}")
-        s_p, doc_p = _fs(sa, "GET", f"/perfis/{uid}{q}")
-        s_c, doc_c = _fs(sa, "GET", f"/carteiras/{uid}{q}")
-        doc = _ler_campos(doc_r) if s_r == 200 else None
+        docs = _ler_varios_bruto(sa, [
+            f"ranqueada/{uid}", f"transacoes/{tx_id}",
+            f"perfis/{uid}", f"carteiras/{uid}"], tx)
+        bruto_r = docs[f"ranqueada/{uid}"]
+        doc = _ler_campos({"fields": bruto_r}) \
+            if bruto_r is not None else None
         # Nome/genero do perfil registrado (autoritativo); a fila
         # so e reserva se o perfil ainda nao existir.
         perfil = perfil_fila
-        if s_p == 200:
-            campos_perfil = _ler_campos(doc_p)
+        bruto_p = docs[f"perfis/{uid}"]
+        if bruto_p is not None:
+            campos_perfil = _ler_campos({"fields": bruto_p})
             if campos_perfil.get("nome_exibicao"):
                 perfil = {"nome": campos_perfil["nome_exibicao"],
                           "genero": campos_perfil.get("genero", "M")}
-        xp_conta = int(_ler_campos(doc_c).get("xp", 0)) if s_c == 200 else 0
+        bruto_c = docs[f"carteiras/{uid}"]
+        xp_conta = int(_ler_campos({"fields": bruto_c}).get(
+            "xp", 0)) if bruto_c is not None else 0
         pontos_antes = int(doc["pontos"]) if doc else 0
         motivo, novo = decidir_ranqueada(
-            doc, s_t == 200, uid, perfil, resultado, total, xp_conta)
+            doc, docs[f"transacoes/{tx_id}"] is not None,
+            uid, perfil, resultado, total, xp_conta)
         genero = perfil["genero"]
         if motivo:
             _fs(sa, "POST", ":rollback", {"transaction": tx})
@@ -1887,6 +2141,7 @@ def _creditar_ranqueada_firestore(sa, uid, partida_id, perfil_fila,
         status, _ = _fs(sa, "POST", ":commit",
                         {"transaction": tx, "writes": writes})
         if status == 200:
+            _invalidar_caches(writes)
             return {"creditado": True, "motivo": "",
                     "pontos_antes": pontos_antes,
                     "pontos_totais": novo["pontos"],
@@ -1995,7 +2250,10 @@ _bot_ranqueada_processadas = set()
 def _perfil_publico_sync(uid, nome, genero, com_skins=True):
     """Perfil que o oponente ve: nome/genero/nivel/patente/skins
     equipadas. Real e bot usam os MESMOS campos (disfarce). Sem
-    uid/backend: base nivel 0/Escravo, sem inventar progresso."""
+    uid/backend: base nivel 0/Escravo, sem inventar progresso.
+    xp/pontos/skins vem de cache TTL curto invalidado por escrita
+    em carteira/ranqueada/inventario; na falta, batchGet
+    carteira+ranqueada em paralelo com a listagem de skins."""
     genero = "F" if str(genero).upper() == "F" else "M"
     patente = patente_de_pontos(0, genero)
     perfil = {"nome": nome, "genero": genero, "nivel": 0,
@@ -2009,23 +2267,38 @@ def _perfil_publico_sync(uid, nome, genero, com_skins=True):
     if sa is None:
         return perfil
     try:
-        carteira = _ler_doc(sa, f"carteiras/{uid}") or {}
-        perfil["nivel"] = nivel_de_xp(int(carteira.get("xp") or 0))
-        ranqueada = _ler_doc(sa, f"ranqueada/{uid}")
-        if ranqueada is not None:
-            patente = patente_de_pontos(
-                int(ranqueada.get("pontos") or 0), genero)
-            perfil.update(patente=patente["nome"],
-                          patente_rotulo=patente["rotulo"],
-                          patente_indice=patente["indice"])
-        if com_skins:
-            equipadas = {}
-            for skin_id, campos in _listar_docs(
-                    sa, f"inventarios/{uid}/skins"):
-                if campos.get("equipada") and campos.get("peca") \
-                        and not skin_id.startswith("padrao_"):
-                    equipadas[campos["peca"]] = skin_id
-            perfil["skins_equipadas"] = equipadas
+        dados = _cache_pegar(_cache_perfil_pub, uid)
+        if dados is _CACHE_MISS or (com_skins
+                                    and dados.get("skins") is None):
+            tarefas = [lambda: _ler_varios(sa, [
+                f"carteiras/{uid}", f"ranqueada/{uid}"])]
+            if com_skins:
+                tarefas.append(lambda: _listar_docs(
+                    sa, f"inventarios/{uid}/skins"))
+            resultados = _paralelo(tarefas)
+            docs = resultados[0]
+            skins = dados.get("skins") \
+                if dados is not _CACHE_MISS else None
+            if com_skins:
+                skins = {}
+                for skin_id, campos in resultados[1]:
+                    if campos.get("equipada") and campos.get("peca") \
+                            and not skin_id.startswith("padrao_"):
+                        skins[campos["peca"]] = skin_id
+            dados = {
+                "xp": int((docs[f"carteiras/{uid}"] or {}).get(
+                    "xp") or 0),
+                "pontos": int((docs[f"ranqueada/{uid}"] or {}).get(
+                    "pontos") or 0),
+                "skins": skins}
+            _cache_guardar(_cache_perfil_pub, uid, dados,
+                           CACHE_PERFIL_PUB_TTL)
+        perfil["nivel"] = nivel_de_xp(dados["xp"])
+        patente = patente_de_pontos(dados["pontos"], genero)
+        perfil.update(patente=patente["nome"],
+                      patente_rotulo=patente["rotulo"],
+                      patente_indice=patente["indice"],
+                      skins_equipadas=dict(dados.get("skins") or {}))
     except Exception as e:
         print("perfil publico falhou:", type(e).__name__, e)
     return perfil
@@ -2087,10 +2360,16 @@ def _remover_uid_das_filas(uid):
 async def _nova_entrada_fila(ws, estado, uid, provedor, perfil, modo):
     """Entrada de fila com perfil publico e sequencia de piedade
     lidos do servidor (base do pareamento e do bot disfarcado)."""
-    publico = await asyncio.to_thread(
-        _perfil_publico_sync, uid, perfil["nome"], perfil["genero"])
-    sequencia = await asyncio.to_thread(_ler_piedade_sync, uid) \
-        if uid else 0
+    if uid:
+        publico, sequencia = await asyncio.gather(
+            asyncio.to_thread(_perfil_publico_sync, uid,
+                              perfil["nome"], perfil["genero"]),
+            asyncio.to_thread(_ler_piedade_sync, uid))
+    else:
+        publico = await asyncio.to_thread(
+            _perfil_publico_sync, uid, perfil["nome"],
+            perfil["genero"])
+        sequencia = 0
     estado["nome"] = perfil["nome"]
     estado["genero"] = perfil["genero"]
     return {"ws": ws, "estado": estado, "uid": uid,
@@ -2624,8 +2903,8 @@ def _atualizar_piedade_sync(uid, partida_id, resultado,
         _piedade_memoria[uid] = novo
         return novo
     agora = time.time()
+    tx_id = _id_deterministico(uid, "piedade", partida_id)
     def funcao(ler, listar, ler_bruto):
-        tx_id = _id_deterministico(uid, "piedade", partida_id)
         progresso = dict(ler(f"progresso/{uid}") or {}, uid=uid)
         atual = int(progresso.get("sequencia_derrotas") or 0)
         if ler(f"transacoes/{tx_id}") is not None:
@@ -2638,7 +2917,8 @@ def _atualizar_piedade_sync(uid, partida_id, resultado,
                       partida_id=partida_id, resultado=resultado,
                       sequencia=novo)]
     try:
-        novo = _executar_transacao(sa, funcao)
+        novo = _executar_transacao(sa, funcao, prefetch=[
+            f"progresso/{uid}", f"transacoes/{tx_id}"])
         _piedade_memoria[uid] = int(novo)
         return int(novo)
     except Exception as e:
@@ -2681,9 +2961,8 @@ def _consumir_credito_bot_ranqueada(uid, partida_id):
         _bot_ranqueada_processadas.add(partida_id)
         return True, ""
     agora = time.time()
+    tx_id = _id_deterministico(uid, "bot_ranqueada_dia", partida_id)
     def funcao(ler, listar, ler_bruto):
-        tx_id = _id_deterministico(uid, "bot_ranqueada_dia",
-                                   partida_id)
         progresso = dict(ler(f"progresso/{uid}") or {}, uid=uid)
         if ler(f"transacoes/{tx_id}") is not None:
             return True, []
@@ -2698,7 +2977,8 @@ def _consumir_credito_bot_ranqueada(uid, partida_id):
             _write_tx(tx_id, uid, "bot_ranqueada_dia", "ranqueada",
                       agora, partida_id=partida_id)]
     try:
-        permitido = _executar_transacao(sa, funcao)
+        permitido = _executar_transacao(sa, funcao, prefetch=[
+            f"progresso/{uid}", f"transacoes/{tx_id}"])
     except Exception as e:
         print("anti-farm bot falhou:", type(e).__name__, e)
         return False, "backend_indisponivel"
@@ -3095,13 +3375,26 @@ async def _recompensar(ws, uid, partida_id, origem, resultado, dificuldade="medi
 #  amigo_remover, amigo_convidar, amigo_aceitar_convite,
 #  amigo_recusar_convite, amigo_cancelar_convite, correio,
 #  correio_coletar, correio_coletar_tudo, correio_excluir,
-#  correio_ler. Banido/sem login/sem service account: ok=false com
+#  correio_ler, preload. preload = pre-carga do lobby numa chamada
+#  so: dados={eventos:{categorias,eventos}, missoes:{nivel,xp,
+#  tempo_hoje_seg,dia,tempo,niveis}, amigos:{amigos,
+#  pedidos_recebidos,pedidos_enviados}, correio:{itens,nao_lidos},
+#  gacha:{preco_gratis,preco_paga,pool,soma_chances,compensacao}}
+#  (cada um no formato da acao individual) + carteira no envelope.
+#  Leituras sistema (estado_conta/eventos/missoes/gacha_info/
+#  amigos/correio/preload) rodam concorrentes na conexao e nao
+#  esperam mutacao/heartbeat; mutacoes do mesmo uid serializam;
+#  respostas podem chegar fora de ordem (pedido_id correlaciona).
+#  Banido/sem login/sem service account: ok=false com
 #  motivo banido|sem_login|backend_nao_configurado|
 #  backend_indisponivel, nunca sucesso fingido. Excecao documentada:
 #  gacha_info e eventos sao catalogo publico — sem backend/login
 #  respondem ok=true com progresso null (definicoes reais, nenhum
 #  progresso inventado); missoes e o resto exigem backend.
-# Push pro uid online (conexao de presenca): amigo_pedido{de_nome},
+# Push pro uid online (conexao de presenca):
+# resumo_sistemas{pedidos_recebidos,correio_nao_lidos} logo apos o
+# autenticado (assincrono, badge do lobby), amigo_pedido{de_nome},
+# amigo_aceito{de_nome} (responder aceitar e auto-aceite mutuo),
 # amigo_convite{convite_id,de_nome,expira_em},
 # amigo_convite_recusado{para_nome,convite_id,motivo: recusado|
 # cancelado|expirado} (para_nome = o outro jogador),
@@ -3210,16 +3503,93 @@ def _listar_docs(sa, colecao, limite=500):
         saida.append((nome.rsplit("/", 1)[-1], _ler_campos(doc)))
     return saida
 
+def _batch_get_bruto(sa, caminhos, tx=None):
+    """{caminho: fields crus|None} via :batchGet (1 chamada pra
+    N documentos, dentro da transacao se tx), ou None se o batch
+    nao responder no formato esperado — quem chama cai pra GETs
+    individuais, entao mock/backend sem batchGet nao quebra."""
+    unicos = list(dict.fromkeys(caminhos))
+    if not unicos:
+        return {}
+    if len(unicos) > 200:  # lotes em paralelo (ex.: muitos amigos)
+        lotes = [unicos[i:i + 200]
+                 for i in range(0, len(unicos), 200)]
+        partes = _paralelo([
+            (lambda lote=lote: _batch_get_bruto(sa, lote, tx))
+            for lote in lotes])
+        if any(parte is None for parte in partes):
+            return None
+        saida = {}
+        for parte in partes:
+            saida.update(parte)
+        return saida
+    corpo = {"documents": [_nome_doc(c) for c in unicos]}
+    if tx:
+        corpo["transaction"] = tx
+    try:
+        status, dados = _fs(sa, "POST", ":batchGet", corpo)
+    except Exception:
+        return None
+    if status != 200 or not isinstance(dados, list):
+        return None
+    saida = {}
+    for entrada in dados:
+        if not isinstance(entrada, dict):
+            return None
+        if "found" in entrada:
+            nome = entrada["found"].get("name", "")
+            saida[nome.split("/documents/", 1)[-1]] = \
+                entrada["found"].get("fields", {})
+        elif "missing" in entrada:
+            nome = entrada["missing"]
+            saida[nome.split("/documents/", 1)[-1]] = None
+        else:
+            return None
+    return saida if set(saida) == set(unicos) else None
+
+def _ler_varios_bruto(sa, caminhos, tx=None):
+    """{caminho: fields crus|None} de varios documentos numa
+    chamada so (batchGet), com fallback pra GET individual."""
+    saida = _batch_get_bruto(sa, caminhos, tx)
+    if saida is not None:
+        return saida
+    saida = {}
+    for caminho in dict.fromkeys(caminhos):
+        caminho_get = "/" + caminho
+        if tx:
+            caminho_get = _com_query(
+                caminho_get,
+                "transaction=" + urllib.parse.quote(tx))
+        status, doc = _fs(sa, "GET", caminho_get)
+        if status == 200:
+            saida[caminho] = doc.get("fields", {})
+        elif status == 404:
+            saida[caminho] = None
+        else:
+            raise RuntimeError(f"GET {caminho} {status}")
+    return saida
+
+def _ler_varios(sa, caminhos, tx=None):
+    """{caminho: campos|None} — _ler_varios_bruto ja convertido."""
+    return {caminho: (_ler_campos({"fields": bruto})
+                       if bruto is not None else None)
+            for caminho, bruto in
+            _ler_varios_bruto(sa, caminhos, tx).items()}
+
 class _AbortarTx(Exception):
     def __init__(self, resultado):
         self.resultado = resultado
 
-def _executar_transacao(sa, funcao):
+def _executar_transacao(sa, funcao, prefetch=(), prefetch_listas=()):
     """funcao(ler, listar, ler_bruto) -> (resultado, writes).
     ler(caminho) -> campos|None; listar(colecao) -> [(id,campos)];
     ler_bruto(caminho) -> fields crus|None (snapshot ranqueada).
     _AbortarTx(resultado) = recusa sem escrever. Commit 409 =
-    reler e tentar de novo (3x), padrao das transacoes existentes."""
+    reler e tentar de novo (3x), padrao das transacoes existentes.
+    Leituras tem cache dentro da tentativa (mesmo doc 2x = 1
+    chamada) e prefetch/prefetch_listas leem tudo que a funcao vai
+    pedir de uma vez: documentos num :batchGet so, em paralelo
+    com as listagens — em vez de 1 round trip por documento."""
     for _tentativa in range(3):
         status, dados = _fs(sa, "POST", ":beginTransaction",
                             {"options": {"readWrite": {}}})
@@ -3227,29 +3597,47 @@ def _executar_transacao(sa, funcao):
             raise RuntimeError(f"beginTransaction {status}")
         tx = dados["transaction"]
         q = "transaction=" + urllib.parse.quote(tx)
-        def ler(caminho):
-            s, doc = _fs(sa, "GET", _com_query("/" + caminho, q))
-            if s == 200:
-                return _ler_campos(doc)
-            if s == 404:
-                return None
-            raise RuntimeError(f"GET {caminho} {s}")
-        def ler_bruto(caminho):
-            s, doc = _fs(sa, "GET", _com_query("/" + caminho, q))
-            if s == 200:
-                return doc.get("fields", {})
-            if s == 404:
-                return None
-            raise RuntimeError(f"GET {caminho} {s}")
-        def listar(colecao):
-            s, resp = _fs(sa, "GET", _com_query(
+        cache = {}         # caminho -> fields crus|None
+        cache_listas = {}  # colecao -> [(id, campos)]
+        def buscar_lista(colecao):
+            s_, resp = _fs(sa, "GET", _com_query(
                 f"/{colecao}?pageSize=500", q))
-            if s == 404:
+            if s_ == 404:
                 return []
-            if s != 200:
-                raise RuntimeError(f"LIST {colecao} {s}")
+            if s_ != 200:
+                raise RuntimeError(f"LIST {colecao} {s_}")
             return [(d.get("name", "").rsplit("/", 1)[-1],
-                     _ler_campos(d)) for d in resp.get("documents", [])]
+                     _ler_campos(d))
+                    for d in resp.get("documents", [])]
+        tarefas = []
+        if prefetch:
+            tarefas.append(lambda: cache.update(
+                _ler_varios_bruto(sa, list(prefetch), tx)))
+        for colecao in prefetch_listas:
+            tarefas.append(
+                lambda c=colecao: cache_listas.__setitem__(
+                    c, buscar_lista(c)))
+        if tarefas:
+            _paralelo(tarefas)
+        def ler_bruto(caminho):
+            if caminho not in cache:
+                s_, doc = _fs(sa, "GET",
+                              _com_query("/" + caminho, q))
+                if s_ == 200:
+                    cache[caminho] = doc.get("fields", {})
+                elif s_ == 404:
+                    cache[caminho] = None
+                else:
+                    raise RuntimeError(f"GET {caminho} {s_}")
+            return copy.deepcopy(cache[caminho])
+        def ler(caminho):
+            bruto = ler_bruto(caminho)
+            return _ler_campos({"fields": bruto}) \
+                if bruto is not None else None
+        def listar(colecao):
+            if colecao not in cache_listas:
+                cache_listas[colecao] = buscar_lista(colecao)
+            return copy.deepcopy(cache_listas[colecao])
         try:
             resultado, writes = funcao(ler, listar, ler_bruto)
         except _AbortarTx as e:
@@ -3261,6 +3649,7 @@ def _executar_transacao(sa, funcao):
         status, _ = _fs(sa, "POST", ":commit",
                         {"transaction": tx, "writes": writes})
         if status == 200:
+            _invalidar_caches(writes)
             return resultado
     raise RuntimeError("conflito de transacao")
 
@@ -3345,8 +3734,15 @@ def _write_conceder_skin(uid, skin_id, agora):
 
 def _perfil_registrado(sa, uid, reserva=None):
     """{nome,genero,provedor} de perfis/{uid}; reserva = estado da
-    conexao ({nome,genero,provedor}) quando o perfil nao existe."""
-    perfil = _ler_doc(sa, f"perfis/{uid}") or {}
+    conexao ({nome,genero,provedor}) quando o perfil nao existe.
+    Campos do doc vem de cache TTL (so positivo: perfil recem-
+    registrado aparece na hora; escrita em perfis/ invalida)."""
+    perfil = _cache_pegar(_cache_perfil_reg, uid)
+    if perfil is _CACHE_MISS:
+        perfil = _ler_doc(sa, f"perfis/{uid}") or {}
+        if perfil:
+            _cache_guardar(_cache_perfil_reg, uid, perfil,
+                           CACHE_PERFIL_REG_TTL)
     reserva = reserva or {}
     nome = perfil.get("nome_exibicao") or reserva.get("nome") or "Jogador"
     genero = perfil.get("genero") or reserva.get("genero") or "M"
@@ -3356,15 +3752,24 @@ def _perfil_registrado(sa, uid, reserva=None):
                         or reserva.get("provedor") or ""}
 
 def _resolver_nick(sa, nome):
-    """(uid, nome_exibicao, genero) por nomes/{minusculo} ou None."""
+    """(uid, nome_exibicao, genero) por nomes/{minusculo} ou None.
+    Cache so de acerto (nick e imutavel; delecao pelo painel
+    invalida): nick recem-registrado resolve na hora."""
     nome = str(nome or "").strip()
     if not NOME_RE.match(nome):
         return None
+    achado = _cache_pegar(_cache_nick, nome.lower())
+    if achado is not _CACHE_MISS:
+        return tuple(achado)
     doc = _ler_doc(sa, f"nomes/{nome.lower()}")
     if not doc or not doc.get("uid"):
         return None
-    return (doc["uid"], doc.get("nome_exibicao", nome),
-            "F" if str(doc.get("genero", "M")).upper() == "F" else "M")
+    resultado = (doc["uid"], doc.get("nome_exibicao", nome),
+                 "F" if str(doc.get("genero", "M")).upper() == "F"
+                 else "M")
+    _cache_guardar(_cache_nick, nome.lower(), resultado,
+                   CACHE_NICK_TTL)
+    return resultado
 
 # --- Banimento ---
 def verificar_banimento(uid):
@@ -3374,17 +3779,22 @@ def verificar_banimento(uid):
     assim; sala comum anonima continua como antes). Erro de rede
     tambem vira None aqui — quem chama em fluxo de economia ja
     falha fechado no backend; banimento e checado de novo em cada
-    acao sistema."""
+    acao sistema. Cache TTL curto (25s) invalidado na hora por
+    banir/desbanir/deletar do painel: era 1 round trip em TODA
+    acao sistema/autenticar/criar/entrar/fila."""
     if not uid:
         return None
-    sa = _service_account()
-    if sa is None:
-        return None
-    try:
-        doc = _ler_doc(sa, f"banimentos/{uid}")
-    except Exception as e:
-        print("verificar_banimento falhou:", type(e).__name__, e)
-        return None
+    doc = _cache_pegar(_cache_ban, uid)
+    if doc is _CACHE_MISS:
+        sa = _service_account()
+        if sa is None:
+            return None
+        try:
+            doc = _ler_doc(sa, f"banimentos/{uid}")
+        except Exception as e:
+            print("verificar_banimento falhou:", type(e).__name__, e)
+            return None
+        _cache_guardar(_cache_ban, uid, doc, CACHE_BAN_TTL)
     if not doc:
         return None
     if doc.get("tipo") == "temporario" \
@@ -3453,6 +3863,19 @@ def _uid_em_partida(uid):
 async def _push_uid(uid, dados):
     for ws in list(presenca.get(uid, ())):
         await enviar(ws, dados)
+
+async def _enviar_resumo_sistemas(ws, uid):
+    """Push resumo_sistemas{pedidos_recebidos, correio_nao_lidos}
+    logo apos o autenticado, sem atrasar o login (tarefa a
+    parte). Cliente usa pros badges do lobby; sem backend ou em
+    erro, simplesmente nao manda (badge velho, nao inventado)."""
+    try:
+        resumo = await asyncio.to_thread(_resumo_sistemas_sync, uid)
+    except Exception as e:
+        print("resumo sistemas falhou:", type(e).__name__, e)
+        return
+    if resumo is not None:
+        await enviar(ws, {"tipo": "resumo_sistemas", **resumo})
 
 async def _despachar_pushes(pushes):
     for tipo_alvo, alvo, dados in pushes or []:
@@ -3541,6 +3964,9 @@ def _incrementar_eventos(uid, partida_id, evento_ids):
     if sa is None or not uid or not evento_ids:
         return False
     agora = time.time()
+    tx_ids = {evento_id: _id_deterministico(
+        uid, "evento", partida_id, evento_id)
+        for evento_id in evento_ids}
     def funcao(ler, listar, ler_bruto):
         progresso = ler(f"progresso/{uid}") or {}
         writes = []
@@ -3549,8 +3975,7 @@ def _incrementar_eventos(uid, partida_id, evento_ids):
             evento = _EVENTOS_POR_ID.get(evento_id)
             if not evento or not evento["ativo"]:
                 continue
-            tx_id = _id_deterministico(uid, "evento", partida_id,
-                                       evento_id)
+            tx_id = tx_ids[evento_id]
             if ler(f"transacoes/{tx_id}") is not None:
                 continue  # esta partida ja contou pra este evento
             campo = f"evento_{evento_id}_progresso"
@@ -3565,7 +3990,9 @@ def _incrementar_eventos(uid, partida_id, evento_ids):
         writes.append(_write_doc(f"progresso/{uid}", novo))
         return True, writes
     try:
-        return _executar_transacao(sa, funcao)
+        return _executar_transacao(sa, funcao, prefetch=[
+            f"progresso/{uid}"] + [f"transacoes/{t}"
+                                   for t in tx_ids.values()])
     except Exception as e:
         print("incrementar_eventos falhou:", type(e).__name__, e)
         return False
@@ -3593,10 +4020,10 @@ def _coletar_evento(sa, uid, evento_id):
         return _sis(False, "nao_encontrado", "Evento nao encontrado.")
     agora = time.time()
     recompensa = evento["recompensa"]
+    tx_id = _id_deterministico(uid, "evento_coleta", evento["id"])
     def funcao(ler, listar, ler_bruto):
         carteira = ler(f"carteiras/{uid}")
         progresso = ler(f"progresso/{uid}") or {}
-        tx_id = _id_deterministico(uid, "evento_coleta", evento["id"])
         if ler(f"transacoes/{tx_id}") is not None or progresso.get(
                 f"evento_{evento['id']}_coletado"):
             raise _AbortarTx(_sis(False, "ja_coletado",
@@ -3645,7 +4072,10 @@ def _coletar_evento(sa, uid, evento_id):
             "xp_delta": xp, "skins_concedidas": concedidas,
             "skins_compensadas": compensadas},
             carteira=carteira_publica(nova)), writes
-    return _executar_transacao(sa, funcao)
+    return _executar_transacao(sa, funcao, prefetch=[
+        f"carteiras/{uid}", f"progresso/{uid}",
+        f"transacoes/{tx_id}", f"ranqueada/{uid}"],
+        prefetch_listas=[f"inventarios/{uid}/skins"])
 
 # --- Missoes: tempo diario (BRT) e recompensa por level ---
 MISSOES_TEMPO = [
@@ -3701,9 +4131,21 @@ def _dados_missoes(progresso, carteira, agora):
 
 def _heartbeat(sa, uid, em_partida):
     """Acumula tempo jogado do dia (BRT): entre heartbeats conta
-    min(elapsed, 90s) se o heartbeat anterior dizia em_partida."""
+    min(elapsed, 90s) se o heartbeat anterior dizia em_partida.
+    Heartbeat de lobby repetido (em_partida False de novo, mesmo
+    dia) nao muda nada no doc: responde da memoria, 0 chamadas.
+    Transicao ou em_partida grava na transacao (begin+batch+
+    commit), como antes."""
     agora = time.time()
     dia = _dia_brt(agora)
+    with _cache_lock:
+        hb = _cache_heartbeat.get(uid)
+        if hb and not em_partida and not hb["em_partida"] \
+                and hb["dia"] == dia \
+                and time.monotonic() < hb["exp"]:
+            hb["em"] = int(agora)
+            return _sis(True, dados={
+                "tempo_hoje_seg": hb["tempo"], "dia": dia})
     def funcao(ler, listar, ler_bruto):
         progresso = dict(ler(f"progresso/{uid}") or {}, uid=uid)
         tempo = int(progresso.get("tempo_seg") or 0) \
@@ -3719,7 +4161,15 @@ def _heartbeat(sa, uid, em_partida):
         return _sis(True, dados={"tempo_hoje_seg": tempo,
                                  "dia": dia}), \
             [_write_doc(f"progresso/{uid}", progresso)]
-    return _executar_transacao(sa, funcao)
+    resultado = _executar_transacao(
+        sa, funcao, prefetch=[f"progresso/{uid}"])
+    with _cache_lock:
+        _cache_heartbeat[uid] = {
+            "dia": dia,
+            "tempo": resultado["dados"]["tempo_hoje_seg"],
+            "em": int(agora), "em_partida": bool(em_partida),
+            "exp": time.monotonic() + CACHE_HEARTBEAT_TTL}
+    return resultado
 
 def _coletar_missao(sa, uid, missao_id):
     missao_id = str(missao_id or "")
@@ -3735,13 +4185,15 @@ def _coletar_missao(sa, uid, missao_id):
             nivel_alvo = None
     if not missao_tempo and nivel_alvo is None:
         return _sis(False, "nao_encontrado", "Missao nao encontrada.")
+    tx_id = _id_deterministico(
+        uid, "missao", missao_id, dia) if missao_tempo else \
+        _id_deterministico(uid, "missao", missao_id)
     def funcao(ler, listar, ler_bruto):
         carteira = ler(f"carteiras/{uid}")
         progresso = dict(ler(f"progresso/{uid}") or {}, uid=uid)
         nova = _carteira_base(carteira)
         gratis = paga = xp = 0
         if missao_tempo:
-            tx_id = _id_deterministico(uid, "missao", missao_id, dia)
             if ler(f"transacoes/{tx_id}") is not None or progresso.get(
                     f"missao_{missao_id}_coletada_dia") == dia:
                 raise _AbortarTx(_sis(
@@ -3758,7 +4210,6 @@ def _coletar_missao(sa, uid, missao_id):
             xp = missao_tempo["recompensa_xp"]
             progresso[f"missao_{missao_id}_coletada_dia"] = dia
         else:
-            tx_id = _id_deterministico(uid, "missao", missao_id)
             if ler(f"transacoes/{tx_id}") is not None or progresso.get(
                     f"nivel_{nivel_alvo}_coletado"):
                 raise _AbortarTx(_sis(
@@ -3789,7 +4240,9 @@ def _coletar_missao(sa, uid, missao_id):
             "missao_id": missao_id, "gratis_delta": gratis,
             "paga_delta": paga, "xp_delta": xp},
             carteira=carteira_publica(nova)), writes
-    return _executar_transacao(sa, funcao)
+    return _executar_transacao(sa, funcao, prefetch=[
+        f"carteiras/{uid}", f"progresso/{uid}",
+        f"transacoes/{tx_id}", f"ranqueada/{uid}"])
 
 
 # --- Gacha ---
@@ -3910,9 +4363,9 @@ def _girar_gacha(sa, uid, moeda, giro_id):
                     "Gacha indisponivel agora.")
     preco = GACHA_PRECO_GRATIS if moeda == "gratis" else GACHA_PRECO_PAGA
     agora = time.time()
+    tx_id = _id_deterministico(uid, "gacha", giro_id)
     def funcao(ler, listar, ler_bruto):
         carteira = ler(f"carteiras/{uid}")
-        tx_id = _id_deterministico(uid, "gacha", giro_id)
         tx = ler(f"transacoes/{tx_id}")
         if tx is not None and tx.get("resultado_json"):
             dados = json.loads(tx["resultado_json"])
@@ -3977,32 +4430,82 @@ def _girar_gacha(sa, uid, moeda, giro_id):
             uid, [campos for _, campos in inventario], agora)
         return _sis(True, dados=dados,
                     carteira=carteira_publica(nova)), writes
-    return _executar_transacao(sa, funcao)
+    return _executar_transacao(sa, funcao, prefetch=[
+        f"carteiras/{uid}", f"transacoes/{tx_id}"],
+        prefetch_listas=[f"inventarios/{uid}/skins"])
 
 # --- Amigos (pedidos/amizades no Firestore; convite em memoria) ---
-def _dados_amigos(sa, uid):
+def _listas_amigos(sa, uid):
+    """(amigos crus, pedidos crus) de amizades/pedidos: listas em
+    paralelo e cache TTL invalidado por qualquer escrita em
+    amizades/{uid}/ ou pedidos/{uid}/ (pedir/responder/remover/
+    deletar). Online/em_partida e nivel/patente NAO vem daqui:
+    sao calculados frescos em _dados_amigos."""
+    listas = _cache_pegar(_cache_amigos, uid)
+    if listas is not _CACHE_MISS:
+        return listas
+    amigos, pedidos = _paralelo([
+        lambda: _listar_docs(sa, f"amizades/{uid}/amigos"),
+        lambda: _listar_docs(sa, f"pedidos/{uid}/itens")])
+    _cache_guardar(_cache_amigos, uid, (amigos, pedidos),
+                   CACHE_AMIGOS_TTL)
+    return amigos, pedidos
+
+def _xp_pontos_lote(sa, uids):
+    """{uid: (xp, pontos)} de varios jogadores: cache de perfil
+    publico pros que tem, UM batchGet (carteiras+ranqueadas de
+    todos) pros demais. Era 2 leituras sequenciais POR amigo."""
+    saida = {}
+    faltam = []
+    for outro_uid in dict.fromkeys(uids):
+        dados = _cache_pegar(_cache_perfil_pub, outro_uid)
+        if dados is _CACHE_MISS:
+            faltam.append(outro_uid)
+        else:
+            saida[outro_uid] = (dados["xp"], dados["pontos"])
+    if faltam:
+        caminhos = []
+        for outro_uid in faltam:
+            caminhos += [f"carteiras/{outro_uid}",
+                         f"ranqueada/{outro_uid}"]
+        docs = _ler_varios(sa, caminhos)
+        for outro_uid in faltam:
+            xp = int((docs[f"carteiras/{outro_uid}"] or {}).get(
+                "xp") or 0)
+            pontos = int((docs[f"ranqueada/{outro_uid}"] or {}).get(
+                "pontos") or 0)
+            saida[outro_uid] = (xp, pontos)
+            _cache_guardar(_cache_perfil_pub, outro_uid,
+                           {"xp": xp, "pontos": pontos,
+                            "skins": None},
+                           CACHE_PERFIL_PUB_TTL)
+    return saida
+
+def _dados_amigos(sa, uid, listas=None):
     """Amigos e pedidos com nivel/patente/online/em_partida
     (perfil publico do servidor; presenca/partida em memoria)."""
+    amigos_crus, pedidos_crus = listas or _listas_amigos(sa, uid)
+    xp_pontos = _xp_pontos_lote(
+        sa, [u for u, _ in amigos_crus + pedidos_crus])
     def item(outro_uid, campos, extra):
-        perfil = _perfil_publico_sync(
-            outro_uid, campos.get("nome", ""),
-            campos.get("genero", "M"), com_skins=False)
+        xp, pontos = xp_pontos.get(outro_uid, (0, 0))
+        patente = patente_de_pontos(
+            pontos, campos.get("genero", "M"))
         dados = {"nome": campos.get("nome", ""),
                  "genero": campos.get("genero", "M"),
-                 "nivel": perfil["nivel"],
-                 "patente": perfil["patente"],
-                 "patente_rotulo": perfil["patente_rotulo"],
-                 "patente_indice": perfil["patente_indice"],
+                 "nivel": nivel_de_xp(xp),
+                 "patente": patente["nome"],
+                 "patente_rotulo": patente["rotulo"],
+                 "patente_indice": patente["indice"],
                  "online": _uid_online(outro_uid),
                  "em_partida": _uid_em_partida(outro_uid)}
         dados.update(extra)
         return dados
-    amigos = []
-    for outro_uid, campos in _listar_docs(sa, f"amizades/{uid}/amigos"):
-        amigos.append(item(outro_uid, campos,
-                           {"desde": int(campos.get("desde") or 0)}))
+    amigos = [item(outro_uid, campos,
+                   {"desde": int(campos.get("desde") or 0)})
+              for outro_uid, campos in amigos_crus]
     recebidos, enviados = [], []
-    for outro_uid, campos in _listar_docs(sa, f"pedidos/{uid}/itens"):
+    for outro_uid, campos in pedidos_crus:
         entrada = item(outro_uid, campos, {
             "criado_em": int(campos.get("criado_em") or 0)})
         if campos.get("direcao") == "recebida":
@@ -4043,8 +4546,13 @@ def _amigo_pedir(sa, uid, meu_perfil, nome_alvo):
         if meu_pedido is not None:
             if meu_pedido.get("direcao") == "recebida":
                 # Pedido inverso pendente: pedir de volta = aceitar.
+                # Push amigo_aceito pro outro: ele fica sabendo na
+                # hora, sem reabrir a tela de amigos.
                 return _sis(True, dados={
-                    "nome": outro_nome, "aceito_automatico": True}), \
+                    "nome": outro_nome, "aceito_automatico": True},
+                    pushes=[("uid", outro_uid, {
+                        "tipo": "amigo_aceito",
+                        "de_nome": meu_perfil["nome"]})]), \
                     _writes_amizade(uid, outro_uid, meu_perfil,
                                     outro_nome, outro_genero, agora)
             raise _AbortarTx(_sis(False, "ja_pedido"))
@@ -4063,7 +4571,9 @@ def _amigo_pedir(sa, uid, meu_perfil, nome_alvo):
                     pushes=[("uid", outro_uid, {
                         "tipo": "amigo_pedido",
                         "de_nome": meu_perfil["nome"]})]), writes
-    return _executar_transacao(sa, funcao)
+    return _executar_transacao(sa, funcao, prefetch=[
+        f"amizades/{uid}/amigos/{outro_uid}",
+        f"pedidos/{uid}/itens/{outro_uid}"])
 
 def _amigo_responder(sa, uid, meu_perfil, nome_alvo, aceitar):
     alvo = _resolver_nick(sa, nome_alvo)
@@ -4078,14 +4588,18 @@ def _amigo_responder(sa, uid, meu_perfil, nome_alvo, aceitar):
             raise _AbortarTx(_sis(False, "pedido_inexistente"))
         if aceitar:
             return _sis(True, dados={"nome": outro_nome,
-                                     "aceito": True}), \
+                                     "aceito": True},
+                        pushes=[("uid", outro_uid, {
+                            "tipo": "amigo_aceito",
+                            "de_nome": meu_perfil["nome"]})]), \
                 _writes_amizade(uid, outro_uid, meu_perfil,
                                 outro_nome, outro_genero, agora)
         writes = [_write_delete(f"pedidos/{uid}/itens/{outro_uid}"),
                   _write_delete(f"pedidos/{outro_uid}/itens/{uid}")]
         return _sis(True, dados={"nome": outro_nome,
                                  "aceito": False}), writes
-    return _executar_transacao(sa, funcao)
+    return _executar_transacao(sa, funcao, prefetch=[
+        f"pedidos/{uid}/itens/{outro_uid}"])
 
 def _amigo_remover(sa, uid, nome_alvo):
     alvo = _resolver_nick(sa, nome_alvo)
@@ -4103,7 +4617,8 @@ def _amigo_remover(sa, uid, nome_alvo):
             _write_delete(f"pedidos/{uid}/itens/{outro_uid}"),
             _write_delete(f"pedidos/{outro_uid}/itens/{uid}")]
         return _sis(True, dados={"nome": outro_nome}), writes
-    return _executar_transacao(sa, funcao)
+    return _executar_transacao(sa, funcao, prefetch=[
+        f"amizades/{uid}/amigos/{outro_uid}"])
 
 # --- Correio (Email + Sistema; individual + broadcast global) ---
 CORREIO_VALIDADE_SEG = 30 * 86400
@@ -4139,15 +4654,25 @@ def _item_correio_publico(item_id, campos, estado=None, global_=False):
 def _listar_correio(sa, uid, agora=None):
     """(itens publicos ordenados desc, nao_lidos). Expirados e
     excluidos somem; lista corta em CORREIO_LISTA_MAX, nao_lidos
-    conta todos os vigentes."""
+    conta todos os vigentes. As 3 listagens (individual, estado,
+    global) vao em paralelo e o resultado fica em cache TTL
+    invalidado por qualquer escrita em correio/correio_estado do
+    uid ou em correio_global (enviar/coletar/ler/excluir)."""
+    cacheado = _cache_pegar(_cache_correio, uid)
+    if cacheado is not _CACHE_MISS:
+        return cacheado
     agora = agora or time.time()
+    individuais, estados_lista, globais = _paralelo([
+        lambda: _listar_docs(sa, f"correio/{uid}/itens"),
+        lambda: _listar_docs(sa, f"correio_estado/{uid}/itens"),
+        lambda: _listar_docs(sa, "correio_global")])
     itens = []
-    for item_id, campos in _listar_docs(sa, f"correio/{uid}/itens"):
+    for item_id, campos in individuais:
         if int(campos.get("expira_em") or 0) <= agora:
             continue
         itens.append(_item_correio_publico(item_id, campos))
-    estados = dict(_listar_docs(sa, f"correio_estado/{uid}/itens"))
-    for item_id, campos in _listar_docs(sa, "correio_global"):
+    estados = dict(estados_lista)
+    for item_id, campos in globais:
         if int(campos.get("expira_em") or 0) <= agora:
             continue
         estado = estados.get(item_id) or {}
@@ -4157,13 +4682,35 @@ def _listar_correio(sa, uid, agora=None):
             item_id, campos, estado, global_=True))
     itens.sort(key=lambda i: i["criado_em"], reverse=True)
     nao_lidos = sum(1 for i in itens if not i["lido"])
-    return itens[:CORREIO_LISTA_MAX], nao_lidos
+    resultado = (itens[:CORREIO_LISTA_MAX], nao_lidos)
+    _cache_guardar(_cache_correio, uid, resultado,
+                   CACHE_CORREIO_TTL)
+    return resultado
 
 def _contar_nao_lidos(sa, uid):
     try:
         return _listar_correio(sa, uid)[1]
     except Exception:
         return 1
+
+def _resumo_sistemas_sync(uid):
+    """{pedidos_recebidos, correio_nao_lidos} pro push
+    resumo_sistemas apos autenticar (listas de amigos e correio
+    em paralelo, ambas com cache). None sem backend."""
+    sa = _service_account()
+    if sa is None or not uid:
+        return None
+    def aquecer_perfil():
+        perfil = _perfil_registrado(sa, uid, {})
+        _resolver_nick(sa, perfil["nome"])
+    (_amigos, pedidos), (_itens, nao_lidos), _aquecido = _paralelo([
+        lambda: _listas_amigos(sa, uid),
+        lambda: _listar_correio(sa, uid),
+        aquecer_perfil])
+    return {"pedidos_recebidos": sum(
+                1 for _u, campos in pedidos
+                if campos.get("direcao") == "recebida"),
+            "correio_nao_lidos": nao_lidos}
 
 def _creditar_anexos(uid, nova, anexos, tem_skins, agora):
     """Aplica anexos na carteira (dict mutado) e devolve
@@ -4184,6 +4731,7 @@ def _correio_coletar(sa, uid, item_id):
     if not item_id:
         return _sis(False, "dados_invalidos")
     agora = time.time()
+    tx_id = _id_deterministico(uid, "correio", item_id)
     def funcao(ler, listar, ler_bruto):
         individual = ler(f"correio/{uid}/itens/{item_id}")
         global_doc = None
@@ -4201,7 +4749,6 @@ def _correio_coletar(sa, uid, item_id):
                                   carteira=carteira_publica(carteira)))
         coletado = bool(campos.get("coletado")) if individual \
             is not None else bool(estado.get("coletado"))
-        tx_id = _id_deterministico(uid, "correio", item_id)
         if coletado or ler(f"transacoes/{tx_id}") is not None:
             raise _AbortarTx(_sis(False, "ja_coletado",
                                   carteira=carteira_publica(carteira)))
@@ -4237,7 +4784,13 @@ def _correio_coletar(sa, uid, item_id):
             "id": item_id, "anexos": anexos,
             "skins_concedidas": concedidas},
             carteira=carteira_publica(nova)), writes
-    return _executar_transacao(sa, funcao)
+    return _executar_transacao(sa, funcao, prefetch=[
+        f"correio/{uid}/itens/{item_id}",
+        f"correio_global/{item_id}",
+        f"correio_estado/{uid}/itens/{item_id}",
+        f"carteiras/{uid}", f"transacoes/{tx_id}",
+        f"ranqueada/{uid}"],
+        prefetch_listas=[f"inventarios/{uid}/skins"])
 
 def _correio_coletar_tudo(sa, uid):
     """Lote razoavel: ate CORREIO_LISTA_MAX itens vigentes com
@@ -4318,7 +4871,18 @@ def _correio_coletar_tudo(sa, uid):
             "paga_delta": total["paga"], "xp_delta": total["xp"],
             "skins_concedidas": concedidas},
             carteira=carteira_publica(nova)), writes
-    return _executar_transacao(sa, funcao)
+    prefetch = [f"carteiras/{uid}", f"ranqueada/{uid}"]
+    for alvo in alvos:
+        prefetch.append("transacoes/" + _id_deterministico(
+            uid, "correio", alvo["id"]))
+        if alvo["global"]:
+            prefetch += [f"correio_global/{alvo['id']}",
+                         f"correio_estado/{uid}/itens/{alvo['id']}"]
+        else:
+            prefetch.append(f"correio/{uid}/itens/{alvo['id']}")
+    return _executar_transacao(
+        sa, funcao, prefetch=prefetch,
+        prefetch_listas=[f"inventarios/{uid}/skins"])
 
 def _correio_ler_excluir(sa, uid, item_id, excluir):
     """ler: marca lido. excluir: individual apaga o doc, global
@@ -4345,21 +4909,39 @@ def _correio_ler_excluir(sa, uid, item_id, excluir):
                            excluido=bool(excluir))
         return _sis(True, dados={"id": item_id}), [_write_doc(
             f"correio_estado/{uid}/itens/{item_id}", novo_estado)]
-    return _executar_transacao(sa, funcao)
+    return _executar_transacao(sa, funcao, prefetch=[
+        f"correio/{uid}/itens/{item_id}",
+        f"correio_global/{item_id}",
+        f"correio_estado/{uid}/itens/{item_id}"])
 
 
 # --- Despacho do protocolo sistema ---
 ACOES_PUBLICAS = ("gacha_info", "eventos")  # catalogo, sem progresso
 ACOES_CONVITE = ("amigo_convidar", "amigo_aceitar_convite",
                  "amigo_recusar_convite", "amigo_cancelar_convite")
+# Leituras nao esperam mutacao/heartbeat na mesma conexao (nem
+# entre si, ate o teto do semaforo); o resto e mutacao e
+# serializa por uid (ver _tratar_sistema).
+ACOES_LEITURA_SISTEMA = ("estado_conta", "eventos", "missoes",
+                         "gacha_info", "amigos", "correio",
+                         "preload")
 CONVITE_VALIDADE_SEG = 60
 
 def _estado_conta(sa, uid, reserva):
+    # batchGet perfil+carteira+ranqueada em paralelo com skins.
+    docs, skins_lista = _paralelo([
+        lambda: _ler_varios(sa, [f"perfis/{uid}",
+                                 f"carteiras/{uid}",
+                                 f"ranqueada/{uid}"]),
+        lambda: _listar_docs(sa, f"inventarios/{uid}/skins")])
+    if docs[f"perfis/{uid}"]:
+        _cache_guardar(_cache_perfil_reg, uid,
+                       docs[f"perfis/{uid}"],
+                       CACHE_PERFIL_REG_TTL)
     perfil = _perfil_registrado(sa, uid, reserva)
-    carteira = _ler_doc(sa, f"carteiras/{uid}")
-    ranqueada = _ler_doc(sa, f"ranqueada/{uid}")
-    skins = [doc_id for doc_id, _ in
-             _listar_docs(sa, f"inventarios/{uid}/skins")]
+    carteira = docs[f"carteiras/{uid}"]
+    ranqueada = docs[f"ranqueada/{uid}"]
+    skins = [doc_id for doc_id, _ in skins_lista]
     xp = int((carteira or {}).get("xp") or 0)
     patente = None
     if ranqueada is not None:
@@ -4369,6 +4951,31 @@ def _estado_conta(sa, uid, reserva):
              "genero": perfil["genero"], "provedor": perfil["provedor"],
              "nivel": nivel_de_xp(xp), "xp": xp, "patente": patente,
              "skins": sorted(skins), "banido": False}
+    return _sis(True, dados=dados,
+                carteira=carteira_publica(carteira))
+
+def _preload(sa, uid, reserva):
+    """Pre-carga do lobby numa chamada so: dados =
+    {eventos, missoes, amigos, correio, gacha} (cada um no MESMO
+    formato da acao individual) + carteira no envelope.
+    progresso/carteira lidos 1x num batchGet, em paralelo com as
+    listas de amigos e correio (com cache); perfis dos amigos
+    num batchGet so. Cliente abre as 5 telas sem 5 idas."""
+    docs, listas_amigos, (itens, nao_lidos) = _paralelo([
+        lambda: _ler_varios(sa, [f"progresso/{uid}",
+                                 f"carteiras/{uid}"]),
+        lambda: _listas_amigos(sa, uid),
+        lambda: _listar_correio(sa, uid)])
+    progresso = docs[f"progresso/{uid}"] or {}
+    carteira = docs[f"carteiras/{uid}"]
+    dados = {
+        "eventos": _dados_eventos(progresso),
+        "missoes": _dados_missoes(progresso, carteira,
+                                  time.time()),
+        "amigos": _dados_amigos(sa, uid, listas_amigos),
+        "correio": {"itens": itens, "nao_lidos": nao_lidos},
+        "gacha": _dados_gacha_info(),
+    }
     return _sis(True, dados=dados,
                 carteira=carteira_publica(carteira))
 
@@ -4383,10 +4990,14 @@ def _checar_acesso(uid):
 def _executar_sistema_sync(uid, reserva, acao, dados):
     """Acoes sistema que so mexem no Firestore (thread). Convites
     sao async (presenca/salas) e ficam fora daqui."""
+    # gacha_info e catalogo publico puro (preco/tabela): sem ban
+    # check nem backend — nao vaza nada de ninguem. Girar continua
+    # checado. eventos mantem o ban check (devolve progresso/
+    # carteira do proprio jogador), mas ele sai do cache.
+    if acao == "gacha_info":
+        return _sis(True, dados=_dados_gacha_info())
     sa = _service_account()
     if sa is None:
-        if acao == "gacha_info":
-            return _sis(True, dados=_dados_gacha_info())
         if acao == "eventos":
             return _sis(True, dados=_dados_eventos(None))
         return _sis(False, "backend_nao_configurado")
@@ -4395,27 +5006,26 @@ def _executar_sistema_sync(uid, reserva, acao, dados):
         return _sis(False, "banido", mensagem_banimento(ban))
     dados = dados if isinstance(dados, dict) else {}
     try:
+        if acao == "preload":
+            return _preload(sa, uid, reserva)
         if acao == "estado_conta":
             return _estado_conta(sa, uid, reserva)
-        if acao == "eventos":
-            progresso = _ler_doc(sa, f"progresso/{uid}") or {}
-            carteira = _ler_doc(sa, f"carteiras/{uid}")
-            return _sis(True, dados=_dados_eventos(progresso),
+        if acao in ("eventos", "missoes"):
+            docs = _ler_varios(sa, [f"progresso/{uid}",
+                                    f"carteiras/{uid}"])
+            progresso = docs[f"progresso/{uid}"] or {}
+            carteira = docs[f"carteiras/{uid}"]
+            dados_acao = _dados_eventos(progresso) \
+                if acao == "eventos" else _dados_missoes(
+                    progresso, carteira, time.time())
+            return _sis(True, dados=dados_acao,
                         carteira=carteira_publica(carteira))
         if acao == "evento_coletar":
             return _coletar_evento(sa, uid, dados.get("evento_id"))
-        if acao == "missoes":
-            progresso = _ler_doc(sa, f"progresso/{uid}") or {}
-            carteira = _ler_doc(sa, f"carteiras/{uid}")
-            return _sis(True, dados=_dados_missoes(
-                progresso, carteira, time.time()),
-                carteira=carteira_publica(carteira))
         if acao == "missao_coletar":
             return _coletar_missao(sa, uid, dados.get("missao_id"))
         if acao == "heartbeat":
             return _heartbeat(sa, uid, dados.get("em_partida") is True)
-        if acao == "gacha_info":
-            return _sis(True, dados=_dados_gacha_info())
         if acao == "gacha_girar":
             return _girar_gacha(sa, uid, str(dados.get("moeda", "")),
                                 str(dados.get("giro_id", "")))
@@ -4459,6 +5069,54 @@ async def _responder_sistema(ws, acao, pedido_id, resultado):
         "dados": resultado["dados"],
         "carteira": resultado["carteira"]})
 
+# Mutacoes sistema do mesmo uid executam uma de cada vez (duas
+# coletas/giros/heartbeats simultaneos nao disputam transacao a
+# toa); leituras nao pegam este lock e nao esperam atras delas.
+_locks_mutacao = {}  # uid -> [asyncio.Lock, referencias]
+_locks_mutacao_guard = threading.Lock()
+_lock_convites = asyncio.Lock()
+
+@contextlib.asynccontextmanager
+async def _lock_mutacao_uid(uid):
+    with _locks_mutacao_guard:
+        entrada = _locks_mutacao.get(uid)
+        if entrada is None:
+            entrada = _locks_mutacao[uid] = [asyncio.Lock(), 0]
+        entrada[1] += 1
+    try:
+        async with entrada[0]:
+            yield
+    finally:
+        with _locks_mutacao_guard:
+            entrada[1] -= 1
+            if entrada[1] <= 0:
+                _locks_mutacao.pop(uid, None)
+
+async def _sistema_na_conexao(ws, estado, dados):
+    """Tarefa sistema concorrente da conexao (ver tratar): leitura
+    com teto de simultaneas, mutacao serializada por uid dentro
+    de _tratar_sistema. Respostas podem chegar fora de ordem —
+    pedido_id correlaciona; push da acao vai antes do resultado
+    dela, como sempre."""
+    acao = str(dados.get("acao", ""))[:48]
+    try:
+        if acao in ACOES_LEITURA_SISTEMA:
+            sem = estado.get("_sem_leitura")
+            if sem is None:
+                sem = estado["_sem_leitura"] = asyncio.Semaphore(8)
+            async with sem:
+                await _tratar_sistema(ws, estado, dados)
+        else:
+            await _tratar_sistema(ws, estado, dados)
+    except Exception as e:
+        print("sistema na conexao falhou:", type(e).__name__, e)
+        # Cliente nao fica esperando pra sempre: resultado de erro
+        # com o mesmo pedido_id (antes a excecao derrubava a
+        # conexao inteira no laco de tratar).
+        await _responder_sistema(
+            ws, acao, str(dados.get("pedido_id", ""))[:64],
+            _sis(False, "backend_indisponivel"))
+
 async def _tratar_sistema(ws, estado, dados):
     acao = str(dados.get("acao", ""))[:48]
     pedido_id = str(dados.get("pedido_id", ""))[:64]
@@ -4490,24 +5148,31 @@ async def _tratar_sistema(ws, estado, dados):
         return
     corpo = dados.get("dados") if isinstance(dados.get("dados"), dict) \
         else {}
-    if acao in ACOES_CONVITE:
-        motivo = await asyncio.to_thread(_checar_acesso, uid)
-        if motivo:
-            mensagem = ""
-            if motivo == "banido":
-                ban = await asyncio.to_thread(verificar_banimento, uid)
-                mensagem = mensagem_banimento(ban)
-            await _responder_sistema(
-                ws, acao, pedido_id, _sis(False, motivo, mensagem))
-            return
-        resultado = await _executar_convite(ws, estado, uid, acao, corpo)
-        await _responder_sistema(ws, acao, pedido_id, resultado)
-        return
     reserva = {"nome": estado.get("nome", ""),
                "genero": estado.get("genero", "M"),
                "provedor": estado.get("provedor", "")}
-    resultado = await asyncio.to_thread(
-        _executar_sistema_sync, uid, reserva, acao, corpo)
+    async def executar():
+        if acao in ACOES_CONVITE:
+            motivo = await asyncio.to_thread(_checar_acesso, uid)
+            if motivo:
+                mensagem = ""
+                if motivo == "banido":
+                    ban = await asyncio.to_thread(
+                        verificar_banimento, uid)
+                    mensagem = mensagem_banimento(ban)
+                return _sis(False, motivo, mensagem)
+            # Convites mexem em salas/presenca dos DOIS lados:
+            # um de cada vez no servidor inteiro (sao raros).
+            async with _lock_convites:
+                return await _executar_convite(
+                    ws, estado, uid, acao, corpo)
+        return await asyncio.to_thread(
+            _executar_sistema_sync, uid, reserva, acao, corpo)
+    if acao in ACOES_LEITURA_SISTEMA:
+        resultado = await executar()
+    else:
+        async with _lock_mutacao_uid(uid):
+            resultado = await executar()
     await _responder_sistema(ws, acao, pedido_id, resultado)
 
 # --- Convites de amigo: x1 comum (nao ranqueada), 60s, em memoria ---
@@ -4670,13 +5335,15 @@ async def _executar_convite(ws, estado, uid, acao, dados):
         estado_lado = conexoes.get(ws_lado)
         if estado_lado is not None:
             _sair_sala_encerrada(ws_lado, estado_lado)
-    perfis_convite = {}
-    for uid_lado, nome_lado, genero_lado in (
-            (convite["de_uid"], convite["de_nome"],
-             convite["de_genero"]),
-            (uid, convite["para_nome"], convite["para_genero"])):
-        perfis_convite[uid_lado] = await asyncio.to_thread(
-            _perfil_publico_sync, uid_lado, nome_lado, genero_lado)
+    lados_perfil = [
+        (convite["de_uid"], convite["de_nome"],
+         convite["de_genero"]),
+        (uid, convite["para_nome"], convite["para_genero"])]
+    perfis_lista = await asyncio.gather(*[
+        asyncio.to_thread(_perfil_publico_sync, u, n, g)
+        for u, n, g in lados_perfil])
+    perfis_convite = {u: perfil for (u, _n, _g), perfil
+                      in zip(lados_perfil, perfis_lista)}
     de_brancas = secrets.choice([True, False])
     lados = [  # [brancas, pretas]
         {"ws": ws_de, "uid": convite["de_uid"],
@@ -4796,10 +5463,16 @@ def _write_dev_acao(acao, alvo_uid, alvo_nome, agora, **detalhes):
 def _ficha_jogador(sa, uid, nome_exibicao, genero_reserva):
     perfil = _perfil_registrado(
         sa, uid, {"nome": nome_exibicao, "genero": genero_reserva})
-    carteira = _ler_doc(sa, f"carteiras/{uid}")
-    ranqueada = _ler_doc(sa, f"ranqueada/{uid}")
-    progresso = _ler_doc(sa, f"progresso/{uid}") or {}
-    banimento = _ler_doc(sa, f"banimentos/{uid}")
+    docs, inventario_lista = _paralelo([
+        lambda: _ler_varios(sa, [f"carteiras/{uid}",
+                                 f"ranqueada/{uid}",
+                                 f"progresso/{uid}",
+                                 f"banimentos/{uid}"]),
+        lambda: _listar_docs(sa, f"inventarios/{uid}/skins")])
+    carteira = docs[f"carteiras/{uid}"]
+    ranqueada = docs[f"ranqueada/{uid}"]
+    progresso = docs[f"progresso/{uid}"] or {}
+    banimento = docs[f"banimentos/{uid}"]
     inventario = [{"skin_id": doc_id,
                    "peca": campos.get("peca", ""),
                    "raridade": normalizar_raridade(
@@ -4807,8 +5480,7 @@ def _ficha_jogador(sa, uid, nome_exibicao, genero_reserva):
                            "raridade", ""),
                    "pack": campos.get("pack", ""),
                    "equipada": bool(campos.get("equipada"))}
-                  for doc_id, campos in
-                  _listar_docs(sa, f"inventarios/{uid}/skins")]
+                  for doc_id, campos in inventario_lista]
     xp = int((carteira or {}).get("xp") or 0)
     patente = patente_de_pontos(
         int((ranqueada or {}).get("pontos") or 0),
@@ -4858,8 +5530,11 @@ def _dev_ajustar_moedas(sa, dados):
         return _dev_resposta(False, "dados_invalidos",
                              "Nenhum valor pra ajustar.")
     agora = time.time()
-    def funcao(ler, listar, ler_bruto):
+    try:
         uid, nome, _genero = _dev_alvo(sa, dados)
+    except _AbortarTx as e:
+        return e.resultado
+    def funcao(ler, listar, ler_bruto):
         carteira = ler(f"carteiras/{uid}")
         nova = _carteira_base(carteira)
         deltas = {campo: ajustes[campo] - nova[campo]
@@ -4879,15 +5554,19 @@ def _dev_ajustar_moedas(sa, dados):
             writes.append(snapshot)
         return _dev_resposta(True, dados={
             "nome": nome, "carteira": carteira_publica(nova)}), writes
-    return _executar_transacao(sa, funcao)
+    return _executar_transacao(sa, funcao, prefetch=[
+        f"carteiras/{uid}", f"ranqueada/{uid}"])
 
 def _dev_remover_skin(sa, dados):
     skin_id = str(dados.get("skin_id", ""))[:64]
     if skin_id in {f"padrao_{p}" for p in PECAS}:
         return _dev_resposta(False, "skin_padrao")
     agora = time.time()
-    def funcao(ler, listar, ler_bruto):
+    try:
         uid, nome, _genero = _dev_alvo(sa, dados)
+    except _AbortarTx as e:
+        return e.resultado
+    def funcao(ler, listar, ler_bruto):
         inventario = dict(listar(f"inventarios/{uid}/skins"))
         doc = inventario.get(skin_id)
         if doc is None:
@@ -4915,7 +5594,8 @@ def _dev_remover_skin(sa, dados):
         return _dev_resposta(True, dados={
             "nome": nome, "skin_id": skin_id,
             "estava_equipada": desequipada}), writes
-    return _executar_transacao(sa, funcao)
+    return _executar_transacao(
+        sa, funcao, prefetch_listas=[f"inventarios/{uid}/skins"])
 
 def _dev_banir(sa, dados, banir=True):
     agora = time.time()
@@ -4928,8 +5608,11 @@ def _dev_banir(sa, dados, banir=True):
         return _dev_resposta(False, "dados_invalidos",
                              "Horas invalidas.")
     motivo = str(dados.get("motivo", ""))[:200]
-    def funcao(ler, listar, ler_bruto):
+    try:
         uid, nome, _genero = _dev_alvo(sa, dados)
+    except _AbortarTx as e:
+        return e.resultado
+    def funcao(ler, listar, ler_bruto):
         if banir:
             doc = {"tipo": tipo, "motivo": motivo,
                    "criado_em": int(agora), "por": "dev",
@@ -5019,6 +5702,7 @@ def _dev_enviar_correio(sa, dados):
     status, _ = _fs(sa, "POST", ":commit", {"writes": writes})
     if status != 200:
         raise RuntimeError(f"commit correio {status}")
+    _invalidar_caches(writes)
     pushes = []
     if alvo_uid:
         if _online(alvo_uid):
@@ -5053,17 +5737,24 @@ def _dev_deletar(sa, dados):
     caminhos = [f"nomes/{nome.lower()}", f"perfis/{uid}",
                 f"carteiras/{uid}", f"ranqueada/{uid}",
                 f"progresso/{uid}", f"banimentos/{uid}"]
-    for doc_id, _ in _listar_docs(sa, f"inventarios/{uid}/skins"):
+    (skins_lista, amigos_lista, pedidos_lista, correio_lista,
+     estado_lista) = _paralelo([
+        lambda: _listar_docs(sa, f"inventarios/{uid}/skins"),
+        lambda: _listar_docs(sa, f"amizades/{uid}/amigos"),
+        lambda: _listar_docs(sa, f"pedidos/{uid}/itens"),
+        lambda: _listar_docs(sa, f"correio/{uid}/itens"),
+        lambda: _listar_docs(sa, f"correio_estado/{uid}/itens")])
+    for doc_id, _ in skins_lista:
         caminhos.append(f"inventarios/{uid}/skins/{doc_id}")
-    for outro_uid, _ in _listar_docs(sa, f"amizades/{uid}/amigos"):
+    for outro_uid, _ in amigos_lista:
         caminhos.append(f"amizades/{uid}/amigos/{outro_uid}")
         caminhos.append(f"amizades/{outro_uid}/amigos/{uid}")
-    for outro_uid, _ in _listar_docs(sa, f"pedidos/{uid}/itens"):
+    for outro_uid, _ in pedidos_lista:
         caminhos.append(f"pedidos/{uid}/itens/{outro_uid}")
         caminhos.append(f"pedidos/{outro_uid}/itens/{uid}")
-    for doc_id, _ in _listar_docs(sa, f"correio/{uid}/itens"):
+    for doc_id, _ in correio_lista:
         caminhos.append(f"correio/{uid}/itens/{doc_id}")
-    for doc_id, _ in _listar_docs(sa, f"correio_estado/{uid}/itens"):
+    for doc_id, _ in estado_lista:
         caminhos.append(f"correio_estado/{uid}/itens/{doc_id}")
     # Auditoria primeiro: se a delecao falhar no meio, o registro
     # da tentativa existe e repetir a acao termina o servico.
@@ -5075,11 +5766,13 @@ def _dev_deletar(sa, dados):
     status, _ = _fs(sa, "POST", ":commit", {"writes": auditoria})
     if status != 200:
         raise RuntimeError(f"commit auditoria {status}")
+    _invalidar_caches(auditoria)
     for i in range(0, len(caminhos), 400):
         writes = [_write_delete(c) for c in caminhos[i:i + 400]]
         status, _ = _fs(sa, "POST", ":commit", {"writes": writes})
         if status != 200:
             raise RuntimeError(f"commit deletar {status}")
+        _invalidar_caches(writes)
     presenca.pop(uid, None)
     return _dev_resposta(True, dados={
         "nome": nome, "uid": uid,
