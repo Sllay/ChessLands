@@ -1,14 +1,27 @@
-// Service worker do ChessLands (PWA instalavel).
-// Estrategia: network-first pra shell do jogo (index.html/js/wasm/pck)
-// — versao nova sempre entra, cache so segura o offline depois da
-// primeira visita. Icones/manifest: cache-first.
+// Service worker do ChessLands (PWA instalável).
+// Estratégia (2026-12-18, entrada de 25-30s): o shell do jogo
+// (index.html/js/wasm/pck/worklets/ícones) é CACHE-FIRST dentro da
+// versão. Antes era network-first e, como o servidor manda
+// Cache-Control: no-cache sem ETag/Last-Modified, TODA visita
+// rebaixava wasm.gz (9,5 MB) + pck (4,7 MB) inteiros — era isso
+// que levava 25-30s até o menu em rede móvel.
+// Versão nova continua entrando: dbf3507b122d é o hash de conteúdo
+// do build (montar-web.py); build novo = sw.js diferente = o
+// navegador instala o SW novo, que precacheia o shell pequeno,
+// apaga o cache velho no activate e baixa wasm/pck novos na
+// primeira visita da versão. Na visita da troca o jogador pode
+// abrir a versão anterior inteira (consistente) e a nova na
+// seguinte — nunca metade de cada.
 // Cuidado com o wasm: o servidor manda index.wasm.gz com
-// Content-Encoding gzip; o navegador entrega o corpo JA descomprimido
-// pro fetch, entao ao guardar no cache removemos content-encoding/
-// content-length, senao o cache serviria corpo puro com cabecalho
-// gzip e o jogo nao abria offline.
-// ae987c8b4b09 e carimbado pelo web-build/montar-web.py a cada build.
-const CACHE = 'chesslands-ae987c8b4b09';
+// Content-Encoding gzip; o navegador entrega o corpo JÁ
+// descomprimido pro fetch, então ao guardar no cache removemos
+// content-encoding/content-length, senão o cache serviria corpo
+// puro com cabeçalho gzip e o jogo não abria offline.
+// dbf3507b122d é carimbado pelo web-build/montar-web.py a cada build.
+const CACHE = 'chesslands-dbf3507b122d';
+// Precache só do shell pequeno: wasm/pck entram no cache pelo
+// fetch do próprio engine (precachear aqui baixaria 14 MB em
+// paralelo com o engine na primeira visita, dobrando a espera).
 const SHELL = [
 	'./',
 	'index.html',
@@ -18,6 +31,13 @@ const SHELL = [
 	'icone-maskable-512.png',
 	'apple-touch-icon.png',
 ];
+const ARQUIVOS_SHELL = new Set([
+	'/', '/index.html', '/index.js', '/index.wasm', '/index.pck',
+	'/index.png', '/index.icon.png', '/index.apple-touch-icon.png',
+	'/index.audio.worklet.js', '/index.audio.position.worklet.js',
+	'/manifest.webmanifest', '/icone-192.png', '/icone-512.png',
+	'/icone-maskable-512.png', '/apple-touch-icon.png',
+]);
 
 self.addEventListener('install', (evento) => {
 	evento.waitUntil(
@@ -37,7 +57,7 @@ self.addEventListener('activate', (evento) => {
 });
 
 async function guardar(request, response) {
-	// Clone sem cabecalhos de compressao/tamanho (ver nota do wasm).
+	// Clone sem cabeçalhos de compressão/tamanho (ver nota do wasm).
 	const headers = new Headers(response.headers);
 	headers.delete('content-encoding');
 	headers.delete('content-length');
@@ -56,30 +76,24 @@ self.addEventListener('fetch', (evento) => {
 	const url = new URL(request.url);
 	if (url.origin !== self.location.origin) return;
 	// Helper de login do Firebase (proxy /__/auth/ na mesma
-	// origem): nunca cachear nem interceptar, senao o retorno
+	// origem): nunca cachear nem interceptar, senão o retorno
 	// do redirect do Google pode ser servido velho do cache.
 	if (url.pathname.startsWith('/__/')) return;
-	// Catalogo dinamico da loja: nunca cachear (preco/ativo tem
-	// que ser o do servidor agora; offline o jogo usa o cache
-	// local dele, nao um JSON velho do SW).
+	// Catálogo dinâmico da loja, saúde e painel: nunca cachear
+	// (preço/ativo tem que ser o do servidor agora; offline o
+	// jogo usa o cache local dele, não um JSON velho do SW).
 	if (url.pathname.startsWith('/loja-catalogo')) return;
-	const ehIcone = /\.(png|webmanifest)$/.test(url.pathname);
-	if (ehIcone) {
-		// Cache-first: icone/manifest nao mudam dentro da versao.
-		evento.respondWith(
-			caches.match(request).then((cacheado) => cacheado || fetch(request).then((resp) => {
+	if (url.pathname === '/saude' || url.pathname.startsWith('/dev')) return;
+	if (!ARQUIVOS_SHELL.has(url.pathname)) return;
+	// Cache-first versionado: visita repetida abre do aparelho,
+	// sem rede. Miss (primeira visita/versão nova): rede e guarda.
+	evento.respondWith(
+		caches.match(request, { ignoreSearch: true }).then((cacheado) => {
+			if (cacheado) return cacheado;
+			return fetch(request).then((resp) => {
 				if (resp.ok) guardar(request, resp);
 				return resp;
-			}))
-		);
-		return;
-	}
-	// Network-first pro resto (html/js/wasm/pck/worklets): online
-	// sempre pega a versao atual; offline cai no cache da ultima visita.
-	evento.respondWith(
-		fetch(request).then((resp) => {
-			if (resp.ok) guardar(request, resp);
-			return resp;
-		}).catch(() => caches.match(request, { ignoreSearch: true }))
+			});
+		})
 	);
 });

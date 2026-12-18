@@ -94,7 +94,30 @@ body {
 		<link id="-gd-engine-icon" rel="icon" type="image/png" href="index.icon.png" />
 <link rel="apple-touch-icon" href="index.apple-touch-icon.png"/>
 <meta name="theme-color" content="#2a1a4a"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="apple-mobile-web-app-title" content="ChessLands"><link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="apple-touch-icon.png">
-	</head>
+	<style>
+#status { background: radial-gradient(ellipse at 50% 35%, #2a1a4a 0%, #180e2c 70%) !important; }
+#status-splash { max-height: 46% !important; max-width: 72% !important; }
+#cl-loading-titulo { color: #f5d98e; font-family: Georgia, 'Times New Roman', serif;
+	font-size: clamp(30px, 7vw, 52px); letter-spacing: 3px; text-align: center;
+	text-shadow: 0 3px 10px rgba(0,0,0,.7); margin: 4px 16px 2px; }
+#cl-loading-texto { color: #e9defc; font-family: Georgia, 'Times New Roman', serif;
+	font-size: clamp(15px, 3.6vw, 20px); text-align: center; margin: 10px 16px 0;
+	min-height: 1.4em; }
+#status-progress { width: min(520px, 78vw) !important; height: 16px;
+	bottom: auto !important; position: relative !important; margin: 14px auto 0 !important;
+	appearance: none; -webkit-appearance: none; background: #241536;
+	border: 2px solid #d9b45b; border-radius: 10px; overflow: hidden; }
+#status-progress::-webkit-progress-bar { background: #241536; }
+#status-progress::-webkit-progress-value { background: linear-gradient(90deg, #8a5fc0, #d9b45b); }
+#status-progress::-moz-progress-bar { background: linear-gradient(90deg, #8a5fc0, #d9b45b); }
+</style>
+<script>
+try { fetch('saude', {cache: 'no-store'}).catch(function () {}); } catch (e) {}
+if ('serviceWorker' in navigator) {
+	navigator.serviceWorker.register('sw.js').catch(function () {});
+}
+</script>
+</head>
 	<body>
 		<canvas id="canvas">
 			Your browser does not support the canvas tag.
@@ -106,13 +129,15 @@ body {
 
 		<div id="status">
 			<img id="status-splash" class="show-image--true fullsize--true use-filter--true" src="index.png" alt="">
-			<progress id="status-progress"></progress>
+			<div id="cl-loading-titulo">ChessLands</div>
+<div id="cl-loading-texto">Acordando o servidor…</div>
+<progress id="status-progress"></progress>
 			<div id="status-notice"></div>
 		</div>
 
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":4707584,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":4738180,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
@@ -205,6 +230,13 @@ const engine = new Engine(GODOT_CONFIG);
 				if (current > 0 && total > 0) {
 					statusProgress.value = current;
 					statusProgress.max = total;
+				const clTexto = document.getElementById('cl-loading-texto');
+				if (clTexto && current > 0 && total > 0) {
+					const pct = Math.min(100, Math.floor(current * 100 / total));
+					clTexto.textContent = pct >= 100
+						? 'Preparando o reino…'
+						: 'Baixando o reino… ' + pct + '%';
+				}
 				} else {
 					statusProgress.removeAttribute('value');
 					statusProgress.removeAttribute('max');
@@ -217,13 +249,6 @@ const engine = new Engine(GODOT_CONFIG);
 }());
 		</script>
 	<script>
-if ('serviceWorker' in navigator) {
-	window.addEventListener('load', function () {
-		navigator.serviceWorker.register('sw.js').catch(function () {});
-	});
-}
-</script>
-<script>
 (function(){
 var SDK='https://www.gstatic.com/firebasejs/10.14.1/';
 var app=null,auth=null,db=null,carregando=null;
@@ -300,8 +325,11 @@ function iniciar(cfg){
   if(carregando)return carregando;
   cfg=cfgEfetiva(cfg);
   carregando=carregarScript('firebase-app-compat.js','app')
-    .then(function(){return carregarScript('firebase-auth-compat.js','auth');})
-    .then(function(){return carregarScript('firebase-firestore-compat.js','firestore');})
+    // Auth e Firestore so dependem do app: em paralelo, nao em fila
+    // (era um download esperando o outro no boot da conta).
+    .then(function(){return Promise.all([
+      carregarScript('firebase-auth-compat.js','auth'),
+      carregarScript('firebase-firestore-compat.js','firestore')]);})
     .then(function(){
       app=(firebase.apps&&firebase.apps.length)
         ?firebase.app():firebase.initializeApp(cfg);
@@ -803,32 +831,32 @@ function mensagemErro(codigo){
   // servico de contas" e ninguem sabia o que tinha acontecido.
   switch(codigo){
     case 'nome_existe':
-      return 'Esse nome ja existe. Escolhe outro.';
+      return 'Esse nome já existe. Escolhe outro.';
     case 'sdk_indisponivel':
-      return 'Nao consegui carregar o servico de contas. '
+      return 'Não consegui carregar o serviço de contas. '
         +'Confere a internet e tenta de novo.';
     case 'auth/network-request-failed':
     case 'unavailable':
     case 'deadline-exceeded':
-      return 'Sem internet pra falar com o servico de contas. '
-        +'Confere a conexao e tenta de novo.';
+      return 'Sem internet pra falar com o serviço de contas. '
+        +'Confere a conexão e tenta de novo.';
     case 'permission-denied':
-      return 'O servico de contas recusou por permissao. '
+      return 'O serviço de contas recusou por permissão. '
         +'Tenta de novo em instantes.';
     case 'auth/operation-not-allowed':
     case 'auth/admin-restricted-operation':
-      return 'Esse tipo de conta nao esta liberado no servico '
+      return 'Esse tipo de conta não está liberado no serviço '
         +'de contas agora.';
     case 'auth/unauthorized-domain':
-      return 'Este endereco nao esta autorizado no servico de contas.';
+      return 'Este endereço não está autorizado no serviço de contas.';
     case 'auth/too-many-requests':
     case 'auth/quota-exceeded':
     case 'resource-exhausted':
       return 'Muitas tentativas agora. Espera um pouco e tenta de novo.';
     case 'sem_login':
-      return 'Sua sessao nao esta ativa. Entra de novo pra continuar.';
+      return 'Sua sessão não está ativa. Entra de novo pra continuar.';
     case 'auth_timeout':
-      return 'O servico de contas demorou demais pra responder. '
+      return 'O serviço de contas demorou demais pra responder. '
         +'Tenta de novo.';
     case 'auth/popup-closed-by-user':
     case 'auth/cancelled-popup-request':
@@ -838,7 +866,7 @@ function mensagemErro(codigo){
       return 'O navegador bloqueou a janela de login. '
         +'Libera popups pra este site e tenta de novo.';
     default:
-      return 'Nao consegui falar com o servico de contas ('
+      return 'Não consegui falar com o serviço de contas ('
         +codigo+'). Tenta de novo.';
   }
 }
