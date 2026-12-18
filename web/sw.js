@@ -5,7 +5,7 @@
 // Cache-Control: no-cache sem ETag/Last-Modified, TODA visita
 // rebaixava wasm.gz (9,5 MB) + pck (4,7 MB) inteiros — era isso
 // que levava 25-30s até o menu em rede móvel.
-// Versão nova continua entrando: ce08e92bd816 é o hash de conteúdo
+// Versão nova continua entrando: 5fcaf417932c é o hash de conteúdo
 // do build (montar-web.py); build novo = sw.js diferente = o
 // navegador instala o SW novo, que precacheia o shell pequeno,
 // apaga o cache velho no activate e baixa wasm/pck novos na
@@ -17,8 +17,8 @@
 // descomprimido pro fetch, então ao guardar no cache removemos
 // content-encoding/content-length, senão o cache serviria corpo
 // puro com cabeçalho gzip e o jogo não abria offline.
-// ce08e92bd816 é carimbado pelo web-build/montar-web.py a cada build.
-const CACHE = 'chesslands-ce08e92bd816';
+// 5fcaf417932c é carimbado pelo web-build/montar-web.py a cada build.
+const CACHE = 'chesslands-5fcaf417932c';
 // Precache só do shell pequeno: wasm/pck entram no cache pelo
 // fetch do próprio engine (precachear aqui baixaria 14 MB em
 // paralelo com o engine na primeira visita, dobrando a espera).
