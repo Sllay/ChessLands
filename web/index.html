@@ -151,7 +151,7 @@ if ('serviceWorker' in navigator) {
 
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":9467500,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":10306112,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
@@ -379,6 +379,13 @@ function tentar(fn){
     return espera(800).then(fn);
   });
 }
+function fotoGoogleDe(user){
+  // photoURL do Firebase Auth (conta Google). So exibicao propria
+  // imediata no cliente: quem grava/valida e o servidor, pela
+  // claim assinada `picture` do ID token — nunca esta string.
+  if(!user||user.isAnonymous)return '';
+  return user.photoURL||'';
+}
 function perfilDe(uid){
   return db.collection('perfis').doc(uid).get().then(function(doc){
     if(!doc.exists)return null;
@@ -411,12 +418,13 @@ function resultadoLogin(user){
   if(user.isAnonymous){
     return perfilDe(user.uid).then(function(perfil){
       return {estado:'ok',logado:true,uid:user.uid,
-        provedor:'convidado',perfil:perfil};
+        provedor:'convidado',perfil:perfil,foto_google:''};
     });
   }
   return sincronizarProvedor(user).then(function(r){
     return {estado:'ok',logado:true,uid:user.uid,
-      provedor:'google',perfil:r.perfil};
+      provedor:'google',perfil:r.perfil,
+      foto_google:fotoGoogleDe(user)};
   });
 }
 function usuarioAtual(){
@@ -466,6 +474,7 @@ function registrarDoc(user,nome,genero){
     });
   }).then(function(){
     return {estado:'ok',uid:user.uid,provedor:provedor,
+      foto_google:fotoGoogleDe(user),
       perfil:{nome:nome,genero:genero}};
   });
 }
@@ -619,6 +628,7 @@ var metodos={
       return sincronizarProvedor(user).then(function(r){
         return {estado:'ok',vinculado:true,ja_vinculado:true,
           uid:user.uid,provedor:'google',perfil:r.perfil,
+          foto_google:fotoGoogleDe(user),
           perfil_atualizado:r.perfil_atualizado};
       });
     }
@@ -644,6 +654,7 @@ var metodos={
           .then(function(s){
             return {estado:'ok',vinculado:true,ja_vinculado:false,
               uid:u.uid,provedor:'google',perfil:s.perfil,
+              foto_google:fotoGoogleDe(u),
               perfil_atualizado:s.perfil_atualizado};
           });
       }).catch(function(e){
@@ -708,6 +719,7 @@ var metodos={
         if(perfil&&perfil.nome)
           return {estado:'ok',uid:user.uid,
             provedor:user.isAnonymous?'convidado':'google',
+            foto_google:fotoGoogleDe(user),
             perfil:perfil,ja_registrado:true};
         return registrarDoc(user,nome,genero).then(function(r){
           r.ja_registrado=false;return r;});
