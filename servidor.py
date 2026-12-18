@@ -26,7 +26,8 @@
 # Economia (carteira/skins, ver ECONOMIA.md): recompensa por partida
 # concluida creditada SO pelo servidor no Firestore (carteiras/{uid} +
 # transacoes/{tx} create-only, idempotente por partida) e compra de
-# skin na loja ({"tipo":"comprar_skin","token":..,"skin_id":..} ->
+# skin na loja (catalogo dinamico em GET /loja-catalogo.json;
+# {"tipo":"comprar_skin","token":..,"skin_id":..} ->
 # {"tipo":"compra",...}): o servidor valida token/saldo pelo catalogo
 # DELE (preco do cliente nunca e aceito), debita gratis primeiro
 # (1 paga = 10 gratis) e concede a skin no inventario na MESMA
@@ -145,6 +146,11 @@ def processar_http(conexao, requisicao):
     if caminho.startswith("/__/auth/") \
             or caminho == "/__/firebase/init.json":
         return _proxy_auth_helper(requisicao)
+    if caminho in ("/loja-catalogo", "/loja-catalogo.json"):
+        # Catalogo dinamico da loja (publico, sem login): o jogo
+        # sincroniza preco/ativo/ordem daqui ao abrir a loja.
+        return _resposta_http(200, json.dumps(catalogo_loja()),
+                              "application/json")
     if caminho == "/economia-status":
         # Vale pras duas fontes da credencial (variavel ou Secret
         # File) e so diz true com JSON valido — sem expor segredo.
@@ -398,13 +404,14 @@ async def tratar(ws):
                     uid = await asyncio.to_thread(
                         validar_id_token, dados["token"]) or uid
                 skin_id = str(dados.get("skin_id", ""))[:64]
+                moeda = str(dados.get("moeda", ""))[:16]
                 if not uid:
                     await enviar(ws, {"tipo": "compra", "skin_id": skin_id,
                         "ok": False, "motivo": "sem_login",
                         "gratis_delta": 0, "paga_delta": 0,
                         "carteira": None})
                 else:
-                    r = await asyncio.to_thread(comprar, uid, skin_id)
+                    r = await asyncio.to_thread(comprar, uid, skin_id, moeda)
                     await enviar(ws, {"tipo": "compra",
                                       "skin_id": skin_id, **r})
             elif tipo == "ranqueada_entrar":
@@ -594,16 +601,117 @@ ABANDONO_MIN_LANCES = 20 # vitoria por abandono so apos isso
 PARTIDA_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 PECAS = ["rei", "dama", "torre", "bispo", "cavalo", "peao"]  # pack padrao
 
-# Loja: catalogo de venda DO SERVIDOR (espelho de scripts/skins.gd
-# vendaveis(); o preco que vale e este — cliente so exibe). Skin
-# nova na loja = entrada aqui + no skins.gd, mesmo id/preco.
+# Loja dinamica: catalogo de venda DO SERVIDOR e a fonte da
+# verdade (preco, ativo/inativo, ordem, destaque, raridade, pack,
+# peca, nome). O jogo so espelha/sincroniza via GET
+# /loja-catalogo.json ao abrir a loja (cache local + fallback
+# embutido offline) e exibe so skin ATIVA que ja exista na base
+# dele (skins.gd); skin desconhecida no cliente e ignorada.
+# Skin ja interna mas fora da loja entra/sai/muda de preco SO
+# mudando o servidor, sem atualizar o jogo: editar SKINS_VENDA
+# abaixo (deploy do servidor) OU o arquivo opcional
+# catalogo-loja.json ao lado deste servidor.py — ele e relido
+# quando o mtime muda, sem restart. Formato do arquivo:
+# {"itens": [{"id": "natal_rei", "ativo": false},
+#            {"id": "natal_dama", "preco_gratis": 250,
+#             "preco_paga": 25, "ordem": 1, "destaque": true}]}
+# Entrada parcial mescla sobre a base pelo id; entrada nova
+# precisa dos campos completos. Compra valida por ESTE catalogo
+# (preco do cliente nunca e aceito; inativa = fora_da_loja).
 # Custo sempre em gratis; paga cobre PAGA_VALE_GRATIS cada e so
 # entra depois de esgotar o gratis (plano gratis-primeiro).
 PAGA_VALE_GRATIS = 10
 SKINS_VENDA = {
-    "natal_dama": {"peca": "dama", "raridade": "epico", "pack": "natal",
-                   "preco_gratis": 300, "preco_paga": 30},
+    "natal_dama": {"nome": "Dama de Natal", "peca": "dama",
+                   "raridade": "epico", "pack": "natal",
+                   "preco_gratis": 300, "preco_paga": 30,
+                   "ativo": True, "ordem": 1, "destaque": True},
+    "natal_rei": {"nome": "Rei de Natal", "peca": "rei",
+                  "raridade": "epico", "pack": "natal",
+                  "preco_gratis": 300, "preco_paga": 30,
+                  "ativo": True, "ordem": 2, "destaque": True},
 }
+RARIDADES = ["comum", "raro", "epico", "lendario"]
+SKIN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+ARQUIVO_CATALOGO_LOJA = Path(__file__).resolve().parent / "catalogo-loja.json"
+_catalogo_cache = {"mtime": None, "itens": None}
+
+def _inteiro_valido(valor, minimo=0, maximo=100000000):
+    return type(valor) is int and minimo <= valor <= maximo
+
+def _validar_item_loja(skin_id, item):
+    """Item completo saneado ou None (entrada invalida e ignorada,
+    nunca derruba o catalogo nem a compra das outras skins)."""
+    if not SKIN_ID_RE.match(str(skin_id)) or not isinstance(item, dict):
+        return None
+    if item.get("peca") not in PECAS \
+            or item.get("raridade") not in RARIDADES:
+        return None
+    if not _inteiro_valido(item.get("preco_gratis")) \
+            or not _inteiro_valido(item.get("preco_paga")):
+        return None
+    if int(item["preco_gratis"]) <= 0 and int(item["preco_paga"]) <= 0:
+        return None
+    ordem = item.get("ordem", 999)
+    if not _inteiro_valido(ordem, -100000, 100000):
+        ordem = 999
+    return {"id": str(skin_id),
+            "nome": str(item.get("nome", skin_id))[:60],
+            "peca": item["peca"], "raridade": item["raridade"],
+            "pack": str(item.get("pack", ""))[:40],
+            "preco_gratis": int(item["preco_gratis"]),
+            "preco_paga": int(item["preco_paga"]),
+            "ativo": item.get("ativo", True) is True,
+            "ordem": int(ordem),
+            "destaque": item.get("destaque", False) is True}
+
+def _itens_catalogo_loja():
+    """{id: item} base + override catalogo-loja.json (relido por
+    mtime). Arquivo ausente/quebrado = so a base, sem erro."""
+    try:
+        mtime = ARQUIVO_CATALOGO_LOJA.stat().st_mtime
+    except OSError:
+        mtime = None
+    if _catalogo_cache["itens"] is not None \
+            and _catalogo_cache["mtime"] == mtime:
+        return _catalogo_cache["itens"]
+    bruto = {sid: dict(item) for sid, item in SKINS_VENDA.items()}
+    if mtime is not None:
+        try:
+            dados = json.loads(
+                ARQUIVO_CATALOGO_LOJA.read_text(encoding="utf-8"))
+            entradas = dados.get("itens", []) if isinstance(dados, dict) \
+                else []
+            if isinstance(entradas, dict):
+                entradas = [dict(v, id=k) for k, v in entradas.items()
+                            if isinstance(v, dict)]
+            for entrada in entradas if isinstance(entradas, list) else []:
+                if isinstance(entrada, dict) and entrada.get("id"):
+                    sid = str(entrada["id"])
+                    mesclado = dict(bruto.get(sid, {}))
+                    mesclado.update({k: v for k, v in entrada.items()
+                                     if k != "id"})
+                    bruto[sid] = mesclado
+        except Exception as e:
+            print("catalogo-loja.json ignorado:", type(e).__name__, e)
+    itens = {}
+    for sid, item in bruto.items():
+        valido = _validar_item_loja(sid, item)
+        if valido:
+            itens[sid] = valido
+    _catalogo_cache.update(mtime=mtime, itens=itens)
+    return itens
+
+def catalogo_loja():
+    """Payload publico de GET /loja-catalogo.json: itens ordenados
+    (destaque primeiro, depois ordem) + versao (hash do conteudo,
+    pro cliente/cache saberem se mudou). Inclui inativas com
+    ativo=false pro cliente esconder na hora ao sincronizar."""
+    itens = sorted(_itens_catalogo_loja().values(),
+                   key=lambda i: (not i["destaque"], i["ordem"], i["id"]))
+    versao = hashlib.sha256(json.dumps(
+        itens, sort_keys=True).encode()).hexdigest()[:16]
+    return {"versao": versao, "itens": itens}
 
 def plano_pagamento(gratis, paga, custo_gratis):
     """(ok, usar_gratis, usar_paga): gratis primeiro, 1 paga = 10
@@ -616,17 +724,34 @@ def plano_pagamento(gratis, paga, custo_gratis):
     usar_paga = -(-falta // PAGA_VALE_GRATIS)  # teto da divisao
     return usar_paga <= paga, usar_gratis, usar_paga
 
-def decidir_compra(carteira, ja_possui, skin):
+def decidir_compra(carteira, ja_possui, skin, moeda=""):
     """Puro/testavel: (motivo_recusa|None, nova_carteira,
-    usar_gratis, usar_paga). carteira = dict atual ou None."""
+    usar_gratis, usar_paga). carteira = dict atual ou None.
+    moeda "gratis"/"paga" (popup da loja): debita SO essa moeda,
+    pelo preco dela na tabela do servidor. "" = cliente antigo,
+    plano misto gratis-primeiro."""
     if ja_possui:
         return "ja_possui", carteira, 0, 0
+    if skin.get("ativo", True) is not True:
+        return "fora_da_loja", carteira, 0, 0
     nova = {"gratis": 0, "paga": 0, "xp": 0, "dia": "",
             "bot_hoje": 0, "online_hoje": 0, "ultimo_bot_em": 0}
     if carteira:
         nova.update({k: carteira[k] for k in nova if k in carteira})
-    ok, usar_gratis, usar_paga = plano_pagamento(
-        nova["gratis"], nova["paga"], int(skin["preco_gratis"]))
+    if moeda in ("gratis", "paga"):
+        preco = int(skin.get("preco_" + moeda, 0))
+        if preco <= 0:
+            return "moeda_invalida", carteira, 0, 0
+        if int(nova[moeda]) < preco:
+            return "saldo_insuficiente", carteira, 0, 0
+        usar_gratis = preco if moeda == "gratis" else 0
+        usar_paga = preco if moeda == "paga" else 0
+        ok = True
+    elif moeda:
+        return "moeda_invalida", carteira, 0, 0
+    else:
+        ok, usar_gratis, usar_paga = plano_pagamento(
+            nova["gratis"], nova["paga"], int(skin["preco_gratis"]))
     if not ok:
         return "saldo_insuficiente", carteira, 0, 0
     nova["gratis"] = int(nova["gratis"]) - usar_gratis
@@ -1054,7 +1179,7 @@ def creditar(uid, partida_id, origem, resultado, dificuldade="medio"):
         return {"creditado": False, "motivo": "backend_indisponivel",
                 "gratis_delta": gratis, "xp_delta": xp, "carteira": None}
 
-def _comprar_firestore(sa, uid, skin_id, skin, agora):
+def _comprar_firestore(sa, uid, skin_id, skin, agora, moeda=""):
     tx_id = id_transacao_compra(uid, skin_id)
     base = f"projects/{PROJETO_FIREBASE}/databases/(default)/documents"
     nome_carteira = f"{base}/carteiras/{uid}"
@@ -1077,7 +1202,7 @@ def _comprar_firestore(sa, uid, skin_id, skin, agora):
         # tx de compra ja existe = ja comprou (mesmo se o doc da
         # skin sumisse): idempotente, nao cobra de novo.
         motivo, nova, usar_gratis, usar_paga = decidir_compra(
-            carteira, s_s == 200 or s_t == 200, skin)
+            carteira, s_s == 200 or s_t == 200, skin, moeda)
         if motivo:
             _fs(sa, "POST", ":rollback", {"transaction": tx})
             return {"ok": False, "motivo": motivo, "gratis_delta": 0,
@@ -1125,7 +1250,7 @@ def _comprar_firestore(sa, uid, skin_id, skin, agora):
     return {"ok": False, "motivo": "conflito", "gratis_delta": 0,
             "paga_delta": 0, "carteira": None}
 
-def comprar(uid, skin_id):
+def comprar(uid, skin_id, moeda=""):
     """Compra de skin (sincrono; chamar via asyncio.to_thread).
     Devolve {ok, motivo, gratis_delta, paga_delta, carteira}.
     Sem service account: backend_nao_configurado, sem cobrar e sem
@@ -1134,7 +1259,7 @@ def comprar(uid, skin_id):
     if skin_id in {f"padrao_{peca}" for peca in PECAS}:
         return {"ok": False, "motivo": "ja_possui",
                 "gratis_delta": 0, "paga_delta": 0, "carteira": None}
-    skin = SKINS_VENDA.get(skin_id)
+    skin = _itens_catalogo_loja().get(skin_id)
     if skin is None:
         return {"ok": False, "motivo": "skin_desconhecida",
                 "gratis_delta": 0, "paga_delta": 0, "carteira": None}
@@ -1143,7 +1268,7 @@ def comprar(uid, skin_id):
         return {"ok": False, "motivo": "backend_nao_configurado",
                 "gratis_delta": 0, "paga_delta": 0, "carteira": None}
     try:
-        return _comprar_firestore(sa, uid, skin_id, skin, time.time())
+        return _comprar_firestore(sa, uid, skin_id, skin, time.time(), moeda)
     except Exception as e:  # rede/credencial: nada foi cobrado
         print("comprar falhou:", type(e).__name__, e)
         return {"ok": False, "motivo": "backend_indisponivel",
