@@ -112,7 +112,7 @@ body {
 
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":8553668,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":8558228,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
@@ -336,6 +336,34 @@ function exigirUsuario(){
     return u;
   });
 }
+function registrarDoc(user,nome,genero){
+  // Transacao nomes/{minusculo} (create-only) + perfis/{uid}.
+  // Nome de OUTRA conta = erro nome_existe; mesmo uid+nome =
+  // idempotente (retry nao duplica nem sobrescreve).
+  var minusculo=nome.toLowerCase();
+  var refNome=db.collection('nomes').doc(minusculo);
+  var refPerfil=db.collection('perfis').doc(user.uid);
+  var provedor=user.isAnonymous?'convidado':'google';
+  return tentar(function(){
+    return db.runTransaction(function(tx){
+      return tx.get(refNome).then(function(doc){
+        if(doc.exists&&doc.data().uid!==user.uid){
+          var erro=new Error('nome_existe');erro.code='nome_existe';throw erro;
+        }
+        if(!doc.exists){
+          tx.set(refNome,{uid:user.uid,nome_exibicao:nome,
+            nome_minusculo:minusculo,genero:genero,
+            criado_em:firebase.firestore.FieldValue.serverTimestamp()});
+        }
+        tx.set(refPerfil,{nome_exibicao:nome,nome_minusculo:minusculo,
+          genero:genero,provedor:provedor});
+      });
+    });
+  }).then(function(){
+    return {estado:'ok',uid:user.uid,provedor:provedor,
+      perfil:{nome:nome,genero:genero}};
+  });
+}
 var metodos={
   sessao:function(){
     return auth.getRedirectResult().then(function(r){
@@ -465,29 +493,61 @@ var metodos={
   },
   registrar:function(nome,genero){
     return exigirUsuario().then(function(user){
-      var minusculo=nome.toLowerCase();
-      var refNome=db.collection('nomes').doc(minusculo);
-      var refPerfil=db.collection('perfis').doc(user.uid);
-      var provedor=user.isAnonymous?'convidado':'google';
-      return tentar(function(){
-        return db.runTransaction(function(tx){
-          return tx.get(refNome).then(function(doc){
-            if(doc.exists&&doc.data().uid!==user.uid){
-              var erro=new Error('nome_existe');erro.code='nome_existe';throw erro;
-            }
-            if(!doc.exists){
-              tx.set(refNome,{uid:user.uid,nome_exibicao:nome,
-                nome_minusculo:minusculo,genero:genero,
-                criado_em:firebase.firestore.FieldValue.serverTimestamp()});
-            }
-            tx.set(refPerfil,{nome_exibicao:nome,nome_minusculo:minusculo,
-              genero:genero,provedor:provedor});
-          });
+      return registrarDoc(user,nome,genero);
+    });
+  },
+  // Migracao da conta LOCAL (convidado criado quando o servico de
+  // contas falhou: nome/genero so neste aparelho, sem uid). Registra
+  // de verdade como anonimo com o MESMO nome/genero pra depois o
+  // vincular_google (linkWithPopup) manter uid/nome/progresso.
+  // Sessao viva de outra conta (perfil com outro nome) NAO e
+  // sobrescrita; nome ocupado por outra conta = nome_existe com
+  // mensagem propria e o anonimo recem-criado e deslogado (nada
+  // fica pendurado; a conta local continua intacta no aparelho).
+  migrar_registrar:function(nome,genero){
+    var criouAnonimo=false;
+    function garantirUsuario(){
+      return usuarioAtual().then(function(user){
+        if(user)return user;
+        return tentar(function(){
+          if(auth.currentUser)return auth.currentUser;
+          return auth.signInAnonymously().then(function(r){
+            criouAnonimo=true;return r.user;});
         });
-      }).then(function(){
-        return {estado:'ok',uid:user.uid,provedor:provedor,
-          perfil:{nome:nome,genero:genero}};
       });
+    }
+    return garantirUsuario().then(function(user){
+      return perfilDe(user.uid).then(function(perfil){
+        if(perfil&&perfil.nome
+            &&perfil.nome.toLowerCase()!==nome.toLowerCase())
+          throw {code:'conta_existente',
+            mensagem:'Este navegador ja tem outra conta do '
+              +'ChessLands ('+perfil.nome+'). Desloga dela primeiro '
+              +'pra vincular a sua conta local — nada foi perdido.'};
+        if(perfil&&perfil.nome)
+          return {estado:'ok',uid:user.uid,
+            provedor:user.isAnonymous?'convidado':'google',
+            perfil:perfil,ja_registrado:true};
+        return registrarDoc(user,nome,genero).then(function(r){
+          r.ja_registrado=false;return r;});
+      });
+    }).catch(function(e){
+      var codigo=(e&&e.code)||'rede';
+      function relancar(){
+        if(codigo==='nome_existe')
+          throw {code:codigo,
+            mensagem:'O nome '+nome+' ja existe em outra conta do '
+              +'ChessLands, entao nao deu pra registrar a sua conta '
+              +'local com ele. Nada foi perdido neste aparelho: '
+              +'desloga e cria a conta com outro nome, ou entra com '
+              +'a conta dona desse nome.'};
+        throw e;
+      }
+      // Anonimo criado agora e registro recusado: desloga pra nao
+      // deixar sessao orfa que sequestraria a proxima entrada.
+      if(criouAnonimo&&auth.currentUser)
+        return auth.signOut().catch(function(){}).then(relancar);
+      return relancar();
     });
   },
   // Economia: leitura da propria carteira/inventario (regras so
