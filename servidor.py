@@ -76,7 +76,7 @@
 # paga NUNCA migra (local nunca ganhou paga de verdade), uma vez
 # so por uid (transacao deterministica) e so pra carteira nova/
 # zerada — carteira com saldo nao e sobrescrita nem somada.
-import asyncio, base64, hashlib, json, mimetypes, os, re, secrets
+import asyncio, base64, hashlib, json, mimetypes, os, re, secrets, signal
 import threading, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -105,11 +105,46 @@ def _resposta_http(status, corpo, tipo="text/plain; charset=utf-8", gzip_enc=Fal
         hs.append(("Content-Encoding", "gzip"))
     return Response(status, "OK" if status == 200 else "Erro", Headers(hs), corpo)
 
+# Proxy transparente do helper de login do Firebase: o cliente usa
+# authDomain=chesslands.onrender.com (mesma origem do jogo) e
+# GET /__/auth/* (+ /__/firebase/init.json) e buscado no
+# firebaseapp.com e servido como se fosse daqui. Sem isso o
+# signInWithRedirect/linkWithRedirect do mobile volta do Google
+# mas o resultado se perde (storage de terceiros particionado no
+# Chrome Android: getRedirectResult=null, loop pra tela de login).
+# E a "Option 3" oficial do Firebase pra host fora do Hosting.
+# Requer tambem https://chesslands.onrender.com/__/auth/handler
+# nos Authorized redirect URIs do cliente OAuth web no Google
+# Cloud (console, uma vez; manter o do firebaseapp.com junto).
+AUTH_HELPER = "https://chess-lands-66a8b.firebaseapp.com"
+
+def _proxy_auth_helper(requisicao):
+    destino = AUTH_HELPER + requisicao.path
+    pedido = urllib.request.Request(destino, headers={
+        "User-Agent": requisicao.headers.get("User-Agent", "ChessLands"),
+        "Accept": requisicao.headers.get("Accept", "*/*"),
+    })
+    try:
+        with urllib.request.urlopen(pedido, timeout=10) as resp:
+            corpo = resp.read()
+            tipo = resp.headers.get("Content-Type",
+                                    "text/html; charset=utf-8")
+            return _resposta_http(resp.status, corpo, tipo)
+    except urllib.error.HTTPError as e:
+        return _resposta_http(e.code, e.read() or b"",
+                              e.headers.get("Content-Type",
+                                            "text/plain; charset=utf-8"))
+    except Exception:
+        return _resposta_http(502, "ChessLands - login indisponivel")
+
 def processar_http(conexao, requisicao):
     # None = deixa o upgrade WebSocket seguir; Response = responde HTTP puro.
     if "upgrade" in requisicao.headers.get("Connection", "").lower():
         return None
     caminho = unquote(urlsplit(requisicao.path).path)
+    if caminho.startswith("/__/auth/") \
+            or caminho == "/__/firebase/init.json":
+        return _proxy_auth_helper(requisicao)
     if caminho == "/economia-status":
         # Vale pras duas fontes da credencial (variavel ou Secret
         # File) e so diz true com JSON valido — sem expor segredo.
@@ -399,6 +434,7 @@ async def tratar(ws):
                         "motivo": "ja_na_fila",
                         "mensagem": "Já estás na fila da ranqueada."})
                 else:
+                    await _abandonar_salas_ranqueadas_do_uid(uid, ws)
                     entrada = {"ws": ws, "estado": estado, "uid": uid,
                                "nome": perfil["nome"],
                                "genero": perfil["genero"],
@@ -503,11 +539,7 @@ async def tratar(ws):
                 # Abandono na ranqueada = derrota de quem saiu (mesmo
                 # cedo: pontos vem das capturas, partida curta rende
                 # o piso e nao da pra farmar abandonando conta alt).
-                sala["ranqueada_creditada"] = True
-                saiu = 0 if cor else 1
-                res = ["derrota", "vitoria"] if saiu == 0 \
-                    else ["vitoria", "derrota"]
-                asyncio.create_task(_finalizar_ranqueada(sala, res))
+                _finalizar_abandono(sala, 0 if cor else 1)
             if sala["iniciou"] and not sala["encerrada"] \
                     and not sala["recompensada"] \
                     and len(sala["tabuleiro"].move_stack) >= ABANDONO_MIN_LANCES:
@@ -1547,6 +1579,56 @@ async def _tentar_parear_ranqueada():
                 "partida_id": sala["partida_id"],
                 **info_sala(sala, i)})
 
+
+def _finalizar_abandono(sala, saiu):
+    """Abandono ranqueado: derrota de quem saiu, vitoria de quem
+    ficou, credito dos dois (idempotente por partida)."""
+    if sala.get("ranqueada_creditada") or sala["encerrada"]:
+        return False
+    sala["ranqueada_creditada"] = True
+    sala["encerrada"] = True
+    res = ["derrota", "vitoria"] if saiu == 0 else ["vitoria", "derrota"]
+    asyncio.create_task(_finalizar_ranqueada(sala, res))
+    return True
+
+async def _abandonar_salas_ranqueadas_do_uid(uid, ws_atual):
+    """Mesma conta reentrando na fila por OUTRA conexao = abandonou
+    a partida ranqueada anterior (ex.: conexao caiu meio-aberta e
+    o servidor ainda nao viu o disconnect). Finaliza e credita o
+    vencedor na hora, em vez de deixar a sala orfa sem pontos."""
+    for sala in list(salas.values()):
+        if not sala.get("ranqueada") or not sala["iniciou"]:
+            continue
+        for i in (0, 1):
+            if sala["uids"][i] == uid and sala["jogadores"][i] is not ws_atual:
+                outro = sala["jogadores"][1 - i]
+                if _finalizar_abandono(sala, i) and outro is not None:
+                    await enviar(outro, {"tipo": "oponente_saiu"})
+
+async def _encerrar_gracioso():
+    """SIGTERM (deploy/restart no Render): credita as ranqueadas em
+    andamento antes de morrer — sala em memoria nao pode virar
+    partida sem pontos. Quem ja desconectou perde; os dois
+    conectados = empate (ninguem abandonou, o servidor caiu)."""
+    tarefas = []
+    for sala in list(salas.values()):
+        if not sala.get("ranqueada") or not sala["iniciou"] \
+                or sala["encerrada"] or sala.get("ranqueada_creditada"):
+            continue
+        sala["ranqueada_creditada"] = True
+        sala["encerrada"] = True
+        presentes = [j is not None for j in sala["jogadores"]]
+        if presentes == [True, False]:
+            res = ["vitoria", "derrota"]
+        elif presentes == [False, True]:
+            res = ["derrota", "vitoria"]
+        else:
+            res = ["empate", "empate"]
+        tarefas.append(_finalizar_ranqueada(sala, res))
+    if tarefas:
+        await asyncio.wait_for(
+            asyncio.gather(*tarefas, return_exceptions=True), 25)
+
 async def _finalizar_ranqueada(sala, resultados):
     """resultados = [resultado_brancas, resultado_pretas]. Calcula
     do historico de capturas do servidor, credita os dois (quem
@@ -1572,6 +1654,10 @@ async def _finalizar_ranqueada(sala, resultados):
             credito = await asyncio.to_thread(
                 creditar_ranqueada, uids[i], sala["partida_id"],
                 sala["perfis"][i], resultados[i], detalhe["total"])
+        print("ranqueada", sala["partida_id"][:8], resultados[i],
+              "total", detalhe["total"], "creditado",
+              credito.get("creditado"), credito.get("motivo", ""),
+              flush=True)
         ws = sala["jogadores"][i]
         if ws is not None:
             await enviar(ws, {"tipo": "resultado_ranqueada",
@@ -1592,9 +1678,22 @@ async def _recompensar(ws, uid, partida_id, origem, resultado, dificuldade="medi
 
 async def main():
     porta = int(os.environ.get("PORT", "10000"))
+    # ping_interval/timeout: conexao meio-aberta (queda sem FIN) e
+    # detectada em ~40s e o abandono ranqueado credita o vencedor,
+    # em vez de a sala ficar fantasma por minutos.
     async with websockets.serve(tratar, "0.0.0.0", porta, max_size=MAX_MSG,
-                                process_request=processar_http):
-        await asyncio.Future()
+                                process_request=processar_http,
+                                ping_interval=20, ping_timeout=20):
+        loop = asyncio.get_running_loop()
+        parar = loop.create_future()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(
+                    sig, lambda: parar.done() or parar.set_result(None))
+            except (NotImplementedError, RuntimeError):
+                pass
+        await parar
+        await _encerrar_gracioso()
 
 if __name__ == "__main__":
     asyncio.run(main())
