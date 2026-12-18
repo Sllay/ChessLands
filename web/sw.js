@@ -7,8 +7,8 @@
 // pro fetch, entao ao guardar no cache removemos content-encoding/
 // content-length, senao o cache serviria corpo puro com cabecalho
 // gzip e o jogo nao abria offline.
-// d7e365161781 e carimbado pelo web-build/montar-web.py a cada build.
-const CACHE = 'chesslands-d7e365161781';
+// db544e71085b e carimbado pelo web-build/montar-web.py a cada build.
+const CACHE = 'chesslands-db544e71085b';
 const SHELL = [
 	'./',
 	'index.html',
@@ -59,6 +59,10 @@ self.addEventListener('fetch', (evento) => {
 	// origem): nunca cachear nem interceptar, senao o retorno
 	// do redirect do Google pode ser servido velho do cache.
 	if (url.pathname.startsWith('/__/')) return;
+	// Catalogo dinamico da loja: nunca cachear (preco/ativo tem
+	// que ser o do servidor agora; offline o jogo usa o cache
+	// local dele, nao um JSON velho do SW).
+	if (url.pathname.startsWith('/loja-catalogo')) return;
 	const ehIcone = /\.(png|webmanifest)$/.test(url.pathname);
 	if (ehIcone) {
 		// Cache-first: icone/manifest nao mudam dentro da versao.
