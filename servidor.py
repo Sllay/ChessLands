@@ -78,18 +78,39 @@
 # so por uid (transacao deterministica) e so pra carteira nova/
 # zerada — carteira com saldo nao e sobrescrita nem somada.
 #
+# Classico (fila casual): {"tipo":"classico_entrar","token"?,"nome":..,
+# "genero":..} — convidado sem token entra com nome; token presente e
+# validado (invalido = classico_erro, nao vira convidado). Respostas
+# classico_fila/classico_pareado/classico_erro; {"tipo":"classico_sair"}
+# -> classico_saiu. Pareia reais FIFO primeiro; sala casual (nao
+# ranqueada), recompensa online existente so pra conta Google.
+# Bot disfarcado (classico e ranqueada): fila sem par apos a espera
+# (ESPERA_BOT_CLASSICO_SEG/ESPERA_BOT_RANQUEADA_SEG) pareia contra um
+# bot do servidor que joga como jogador comum no protocolo (nick/
+# nivel/patente/skins no perfil do oponente, nenhuma flag visivel;
+# a flag fica so na sala, interna). Ranqueada contra bot tem
+# anti-farm (teto de pontos e de partidas creditadas/dia) e
+# piedade apos sequencia de derrotas/afogamentos — detalhes na
+# secao "Filas, bot disfarcado, piedade e revanche".
+# Revanche: em sala casual encerrada, {"tipo":"revanche_pedir"} ->
+# o outro recebe revanche_pedido; {"tipo":"revanche_responder",
+# "aceitar":bool} -> revanche_aceita (nova sala, cores trocadas) ou
+# revanche_recusada (recusa/expiracao 60s). Ranqueada recusa sempre.
+# GET /saude -> {"ok":true} (warmup do cliente, sem dados).
+#
 # Sistemas (eventos/missoes/gacha/amigos/correio/banimento) e painel
 # dev: protocolo completo no comentario da secao "Sistemas" mais
 # abaixo. Resumo: presenca via autenticar com nome/genero, acoes via
 # {"tipo":"sistema",...}, push pra conexao de presenca, painel em
 # GET /dev com API dev por WebSocket (chave CHESSLANDS_DEV_CHAVE).
-import asyncio, base64, hashlib, hmac, json, mimetypes, os, re, secrets, signal
+import asyncio, base64, hashlib, hmac, json, mimetypes, os, random, re, secrets, signal
 import threading, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 import chess
 import websockets
+_rng = random.SystemRandom()  # sorteios de bot/perfil (nao e segredo)
 from websockets.datastructures import Headers
 from websockets.http11 import Response
 
@@ -102,15 +123,49 @@ TIPOS_EXTRA = {".wasm": "application/wasm", ".pck": "application/octet-stream",
                ".webmanifest": "application/manifest+json",
                ".json": "application/json"}
 
-def _resposta_http(status, corpo, tipo="text/plain; charset=utf-8", gzip_enc=False):
+def _resposta_http(status, corpo, tipo="text/plain; charset=utf-8",
+                   gzip_enc=False, cabecalhos=None):
     if isinstance(corpo, str):
         corpo = corpo.encode()
     hs = [("Content-Type", tipo),
-          ("Content-Length", str(len(corpo))),
-          ("Cache-Control", "no-cache")]
+          ("Content-Length", str(len(corpo)))]
+    extras = list(cabecalhos or [])
+    if not any(k.lower() == "cache-control" for k, _v in extras):
+        hs.append(("Cache-Control", "no-cache"))
+    hs.extend(extras)
     if gzip_enc:
         hs.append(("Content-Encoding", "gzip"))
     return Response(status, "OK" if status == 200 else "Erro", Headers(hs), corpo)
+
+# Cabecalhos de protecao do painel dev e de TODO 404 (o 404 do
+# painel tem que ser identico ao de rota inexistente: mesmo status,
+# corpo e cabecalhos — nada revela que /dev existe).
+CABECALHOS_PROTEGIDOS = [("X-Robots-Tag", "noindex, nofollow"),
+                         ("X-Content-Type-Options", "nosniff"),
+                         ("Cache-Control", "no-store"),
+                         ("Referrer-Policy", "no-referrer")]
+
+def _resposta_404():
+    return _resposta_http(404, "ChessLands - nao encontrado",
+                          cabecalhos=CABECALHOS_PROTEGIDOS)
+
+def _caminho_dev_secreto():
+    """CHESSLANDS_DEV_CAMINHO: None = nao definido (painel em /dev,
+    fluxo do dono: pegar a chave no Render e entrar em /dev);
+    "" = definido mas invalido (fail-closed: /dev vira 404 e nenhum
+    caminho serve o painel); "/segredo" = caminho secreto valido
+    (/dev vira 404 sempre, so o secreto serve). Formato: 8-128
+    caracteres [A-Za-z0-9._~/-], comecando com / (a barra inicial e
+    opcional na env)."""
+    bruto = (os.environ.get("CHESSLANDS_DEV_CAMINHO", "") or "").strip()
+    if not bruto:
+        return None
+    caminho = bruto if bruto.startswith("/") else "/" + bruto
+    caminho = caminho.rstrip("/")
+    if not re.fullmatch(r"/[A-Za-z0-9._~-]{8,128}(/[A-Za-z0-9._~-]+)*",
+                        caminho) or caminho in ("/dev", "/saude"):
+        return ""
+    return caminho
 
 # Proxy transparente do helper de login do Firebase: o cliente usa
 # authDomain=chesslands.onrender.com (mesma origem do jogo) e
@@ -157,19 +212,37 @@ def processar_http(conexao, requisicao):
         # sincroniza preco/ativo/ordem daqui ao abrir a loja.
         return _resposta_http(200, json.dumps(catalogo_loja()),
                               "application/json")
-    if caminho in ("/dev", "/dev/"):
-        # Painel dev (ver secao Painel dev): pagina GET inline; a
-        # API vai por WebSocket {"tipo":"dev",...} com a chave no
-        # corpo da mensagem (process_request do websockets nao
-        # entrega body de POST e chave nunca vai em URL). Sem
-        # CHESSLANDS_DEV_CHAVE no ambiente: 503, painel desativado.
+    if caminho in ("/saude", "/saude/"):
+        # Warmup leve do cliente (acordar o servico): sem dados.
+        return _resposta_http(200, json.dumps({"ok": True}),
+                              "application/json",
+                              cabecalhos=[("Cache-Control", "no-store")])
+    # Painel dev (ver secao Painel dev): pagina GET inline; a API
+    # vai por WebSocket {"tipo":"dev",...} com a chave no corpo da
+    # mensagem (process_request do websockets nao entrega body de
+    # POST e chave nunca vai em URL). Padrao: /dev serve a tela de
+    # chave (o dono pega a chave no Render e entra em /dev — 404
+    # total aqui trancaria o proprio dono). Com
+    # CHESSLANDS_DEV_CAMINHO definido, /dev vira 404 generico e so
+    # o caminho secreto serve. Sem CHESSLANDS_DEV_CHAVE: 404
+    # generico em qualquer caminho (nada revela o painel).
+    # Variacoes (/dev/*, /admin, ...) caem no 404 generico abaixo.
+    secreto = _caminho_dev_secreto()
+    if secreto is None:
+        caminhos_painel = ("/dev", "/dev/")
+    elif secreto:
+        caminhos_painel = (secreto, secreto + "/")
+    else:
+        caminhos_painel = ()
+    if caminho in caminhos_painel:
         if not _chave_dev():
-            return _resposta_http(503,
-                "ChessLands - painel dev desativado: defina a "
-                "variavel CHESSLANDS_DEV_CHAVE no servidor.",
-                "text/plain; charset=utf-8")
+            return _resposta_404()
         return _resposta_http(200, PAGINA_DEV_HTML,
-                              "text/html; charset=utf-8")
+                              "text/html; charset=utf-8",
+                              cabecalhos=CABECALHOS_PROTEGIDOS + [
+                                  ("X-Frame-Options", "DENY")])
+    if caminho in ("/dev", "/dev/") or caminho.startswith("/dev/"):
+        return _resposta_404()
     if caminho == "/economia-status":
         # Vale pras duas fontes da credencial (variavel ou Secret
         # File) e so diz true com JSON valido — sem expor segredo.
@@ -180,7 +253,7 @@ def processar_http(conexao, requisicao):
         caminho = "/index.html"
     arquivo = (PASTA_WEB / caminho.lstrip("/")).resolve()
     if PASTA_WEB.resolve() not in arquivo.parents:
-        return _resposta_http(404, "ChessLands - nao encontrado")
+        return _resposta_404()
     # .wasm vai comprimido no repo (limite de upload): serve .gz com
     # Content-Encoding gzip, o navegador descomprime sozinho.
     gz = arquivo.with_name(arquivo.name + ".gz")
@@ -188,7 +261,7 @@ def processar_http(conexao, requisicao):
         tipo = TIPOS_EXTRA.get(arquivo.suffix.lower()) or "application/octet-stream"
         return _resposta_http(200, gz.read_bytes(), tipo, gzip_enc=True)
     if not arquivo.is_file():
-        return _resposta_http(404, "ChessLands - nao encontrado")
+        return _resposta_404()
     tipo = TIPOS_EXTRA.get(arquivo.suffix.lower()) \
         or mimetypes.guess_type(arquivo.name)[0] or "application/octet-stream"
     return _resposta_http(200, arquivo.read_bytes(), tipo)
@@ -201,7 +274,8 @@ PROMOCOES = {"dama": chess.QUEEN, "torre": chess.ROOK,
              "bispo": chess.BISHOP, "cavalo": chess.KNIGHT}
 
 salas = {}  # codigo -> {"jogadores": [ws_brancas|None, ws_pretas|None],
-fila_ranqueada = []  # entradas {ws, estado, uid, nome, genero, desde}
+fila_ranqueada = []  # entradas {ws, estado, uid, nome, genero, desde, ...}
+fila_classico = []   # idem, fila casual (convidado permitido)
 conexoes = {}  # ws -> estado {codigo, cor, uid, provedor} (o pareamento
                # da ranqueada escreve no estado do OUTRO jogador, que
                # esta esperando na fila sem mandar mensagem)
@@ -285,12 +359,15 @@ async def tratar(ws):
             if not isinstance(dados, dict):
                 continue
             tipo = dados.get("tipo")
-            if tipo in ("criar", "entrar") and codigo is not None:
+            if tipo in ("criar", "entrar") and codigo is not None \
+                    and codigo in salas \
+                    and not salas[codigo]["encerrada"]:
                 await enviar(ws, {"tipo": "erro", "mensagem": "Ja estas numa sala"})
             elif tipo in ("criar", "entrar") and any(
-                    e["ws"] is ws for e in fila_ranqueada):
+                    e["ws"] is ws
+                    for e in fila_ranqueada + fila_classico):
                 await enviar(ws, {"tipo": "erro",
-                    "mensagem": "Sai da fila da ranqueada primeiro"})
+                    "mensagem": "Sai da fila primeiro"})
             elif tipo == "criar":
                 if len(salas) >= MAX_SALAS:
                     await enviar(ws, {"tipo": "erro", "mensagem": "Servidor cheio"})
@@ -304,6 +381,7 @@ async def tratar(ws):
                     await enviar(ws, {"tipo": "erro", "motivo": "banido",
                                       "mensagem": mensagem_banimento(ban)})
                     continue
+                _sair_sala_encerrada(ws, estado)
                 codigo = novo_codigo()
                 # Cor sorteada (cliente novo manda nome/genero; cliente
                 # antigo, sem nome, mantem o comportamento antigo:
@@ -315,6 +393,11 @@ async def tratar(ws):
                 uids = [None, None]; uids[indice] = uid
                 salas[codigo] = {"jogadores": jogadores, "perfis": perfis,
                                  "uids": uids, "ranqueada": False,
+                                 "classico": False, "bot": None,
+                                 "revanche": None,
+                                 "provedores": [estado.get("provedor", "")
+                                                if i == indice else ""
+                                                for i in (0, 1)],
                                  "capturas": [[], []],
                                  "partida_id": secrets.token_hex(16),
                                  "recompensada": False,
@@ -346,10 +429,21 @@ async def tratar(ws):
                         if sala["jogadores"][i] is None:
                             livre = i
                 if sala and livre is not None:
+                    _sair_sala_encerrada(ws, estado)
                     codigo = alvo
                     sala["jogadores"][livre] = ws
-                    sala["perfis"][livre] = perfil_de(dados)
+                    perfil_entra = perfil_de(dados)
+                    sala["perfis"][livre] = await asyncio.to_thread(
+                        _perfil_publico_sync, uid, perfil_entra["nome"],
+                        perfil_entra["genero"])
                     sala["uids"][livre] = uid
+                    sala.setdefault("provedores", ["", ""])
+                    sala["provedores"][livre] = estado.get("provedor", "")
+                    outro = 1 - livre
+                    base = sala["perfis"][outro] or perfil_entra
+                    sala["perfis"][outro] = await asyncio.to_thread(
+                        _perfil_publico_sync, sala["uids"][outro],
+                        base["nome"], base["genero"])
                     sala["iniciou"] = True
                     cor = livre == 0
                     await enviar(ws, {"tipo": "sala", "codigo": codigo,
@@ -389,9 +483,12 @@ async def tratar(ws):
                         "banido": False,
                         "mensagem": "Sessao invalida. Entra de novo."})
                 else:
-                    if codigo in salas and cor is not None:
+                    if codigo in salas and cor is not None \
+                            and not salas[codigo]["encerrada"]:
                         salas[codigo]["uids"][0 if cor else 1] = uid
                     else:
+                        if codigo in salas and cor is not None:
+                            salas[codigo]["uids"][0 if cor else 1] = uid
                         _registrar_presenca(ws, estado, uid)
                     # carteira zerada + pack padrao, se faltarem
                     asyncio.create_task(
@@ -521,23 +618,27 @@ async def tratar(ws):
                     await enviar(ws, {"tipo": "ranqueada_erro",
                         "motivo": "banido",
                         "mensagem": mensagem_banimento(ban)})
-                elif codigo is not None:
+                elif codigo is not None and codigo in salas \
+                        and not salas[codigo]["encerrada"]:
                     await enviar(ws, {"tipo": "ranqueada_erro",
                         "motivo": "ja_em_partida",
                         "mensagem": "Já estás numa partida."})
                 elif any(e["ws"] is ws or e["uid"] == uid
-                         for e in fila_ranqueada):
+                         for e in fila_ranqueada + fila_classico):
                     await enviar(ws, {"tipo": "ranqueada_erro",
                         "motivo": "ja_na_fila",
-                        "mensagem": "Já estás na fila da ranqueada."})
+                        "mensagem": "Já estás numa fila."})
                 else:
                     await _abandonar_salas_ranqueadas_do_uid(uid, ws)
-                    entrada = {"ws": ws, "estado": estado, "uid": uid,
-                               "nome": perfil["nome"],
-                               "genero": perfil["genero"],
-                               "desde": time.time()}
+                    _sair_sala_encerrada(ws, estado)
+                    codigo, cor = None, None
+                    entrada = await _nova_entrada_fila(
+                        ws, estado, uid, "google.com", perfil,
+                        "ranqueada")
                     fila_ranqueada.append(entrada)
                     await _tentar_parear_ranqueada()
+                    if entrada in fila_ranqueada:
+                        _agendar_bot_fila(entrada, "ranqueada")
                     # pareado: o estado ganhou codigo/cor na fila
                     codigo, cor = estado["codigo"], estado["cor"]
                     if entrada in fila_ranqueada:
@@ -545,11 +646,72 @@ async def tratar(ws):
                             "posicao": fila_ranqueada.index(entrada) + 1,
                             "esperando": True})
             elif tipo == "ranqueada_sair":
-                antes = len(fila_ranqueada)
-                fila_ranqueada[:] = [e for e in fila_ranqueada
-                                     if e["ws"] is not ws]
-                await enviar(ws, {"tipo": "ranqueada_saiu",
-                                  "ok": len(fila_ranqueada) < antes})
+                saiu = _remover_da_fila(fila_ranqueada, ws)
+                await enviar(ws, {"tipo": "ranqueada_saiu", "ok": saiu})
+            elif tipo == "classico_entrar":
+                # Fila casual: convidado sem token entra com nome;
+                # token presente e validado e invalido recusa (nao
+                # rebaixa pra convidado). Sem token, herda a conta
+                # ja autenticada nesta conexao, se houver.
+                perfil = perfil_de(dados)
+                nome_bruto = str(dados.get("nome", "")).strip()
+                identidade = None
+                if dados.get("token"):
+                    identidade = await asyncio.to_thread(
+                        validar_identidade, dados["token"])
+                    if identidade:
+                        uid = identidade["uid"]
+                        estado["provedor"] = identidade["provedor"]
+                provedor = estado.get("provedor", "") if uid else ""
+                ban = await asyncio.to_thread(verificar_banimento, uid) \
+                    if uid else None
+                if not NOME_RE.match(nome_bruto):
+                    await enviar(ws, {"tipo": "classico_erro",
+                        "motivo": "nome_invalido",
+                        "mensagem": "Nome de 3 a 8 letras, numeros, _ ou - pra entrar no classico."})
+                elif dados.get("token") and not identidade:
+                    await enviar(ws, {"tipo": "classico_erro",
+                        "motivo": "sem_login",
+                        "mensagem": "Sessao invalida. Entra de novo ou joga como convidado sem token."})
+                elif ban:
+                    await enviar(ws, {"tipo": "classico_erro",
+                        "motivo": "banido",
+                        "mensagem": mensagem_banimento(ban)})
+                elif codigo is not None and codigo in salas \
+                        and not salas[codigo]["encerrada"]:
+                    await enviar(ws, {"tipo": "classico_erro",
+                        "motivo": "ja_em_partida",
+                        "mensagem": "Já estás numa partida."})
+                elif any(e["ws"] is ws
+                         or (uid and e["uid"] == uid)
+                         for e in fila_classico + fila_ranqueada):
+                    await enviar(ws, {"tipo": "classico_erro",
+                        "motivo": "ja_na_fila",
+                        "mensagem": "Já estás numa fila."})
+                elif len(salas) >= MAX_SALAS:
+                    await enviar(ws, {"tipo": "classico_erro",
+                        "motivo": "servidor_cheio",
+                        "mensagem": "Servidor cheio, tenta de novo ja ja."})
+                else:
+                    _sair_sala_encerrada(ws, estado)
+                    codigo, cor = None, None
+                    entrada = await _nova_entrada_fila(
+                        ws, estado, uid, provedor, perfil, "classico")
+                    fila_classico.append(entrada)
+                    await _tentar_parear_classico()
+                    codigo, cor = estado["codigo"], estado["cor"]
+                    if entrada in fila_classico:
+                        _agendar_bot_fila(entrada, "classico")
+                        await enviar(ws, {"tipo": "classico_fila",
+                            "posicao": fila_classico.index(entrada) + 1,
+                            "esperando": True})
+            elif tipo == "classico_sair":
+                saiu = _remover_da_fila(fila_classico, ws)
+                await enviar(ws, {"tipo": "classico_saiu", "ok": saiu})
+            elif tipo in ("revanche_pedir", "revanche_responder"):
+                await _tratar_revanche(ws, estado, dados)
+                codigo, cor, uid = (estado["codigo"], estado["cor"],
+                                    estado["uid"])
             elif tipo == "sistema":
                 await _tratar_sistema(ws, estado, dados)
                 # amigo_aceitar_convite pode ter virado esta conexao
@@ -560,89 +722,23 @@ async def tratar(ws):
                 await _tratar_dev(ws, estado, dados)
             elif tipo == "lance" and codigo in salas:
                 sala = salas[codigo]
-                tabuleiro = sala["tabuleiro"]
-                if sala["encerrada"]:
-                    await enviar(ws, {"tipo": "erro", "mensagem": "Partida encerrada"})
-                    continue
-                if sala["jogadores"][0] is None or sala["jogadores"][1] is None:
-                    await enviar(ws, {"tipo": "erro", "mensagem": "Oponente ainda nao entrou"})
-                    continue
-                if tabuleiro.turn != (chess.WHITE if cor else chess.BLACK):
-                    await enviar(ws, {"tipo": "erro", "mensagem": "Nao e teu turno"})
-                    continue
-                try:
-                    de = _casa_valida(dados["de"]); para = _casa_valida(dados["para"])
-                    nome_promocao = str(dados.get("promocao", "dama")).lower()
-                    eh_promocao = _eh_promocao(tabuleiro, de, para)
-                    if eh_promocao and nome_promocao not in PROMOCOES:
-                        await enviar(ws, {"tipo": "erro", "mensagem": "Promocao invalida"})
-                        continue
-                    lance = chess.Move(para_casa(de[0], de[1]), para_casa(para[0], para[1]),
-                                       promotion=PROMOCOES[nome_promocao] if eh_promocao else None)
-                except (KeyError, IndexError, TypeError, ValueError):
-                    await enviar(ws, {"tipo": "erro", "mensagem": "Lance malformado"})
-                    continue
-                if lance not in tabuleiro.legal_moves:
-                    await enviar(ws, {"tipo": "erro", "mensagem": "Lance ilegal"})
-                    continue
-                if sala.get("ranqueada"):
-                    # Historico de capturas derivado do tabuleiro DO
-                    # SERVIDOR (nunca do cliente): alimenta base/bonus.
-                    captura = _captura_do_lance(tabuleiro, lance)
-                    if captura:
-                        sala["capturas"][0 if cor else 1].append(captura)
-                tabuleiro.push(lance)
-                resultado = ""
-                if tabuleiro.is_checkmate():
-                    resultado = "mate_brancas" if tabuleiro.turn == chess.BLACK else "mate_pretas"
-                elif tabuleiro.is_stalemate():
-                    resultado = "empate"
-                    # Quem moveu afogou o rei inimigo (evento
-                    # afogar_rei); minimo de lances anti-farm igual
-                    # ao da recompensa online, idempotente por
-                    # partida no registro.
-                    uid_movedor = sala["uids"][0 if cor else 1]
-                    if uid_movedor and len(tabuleiro.move_stack) \
-                            >= ONLINE_MIN_LANCES:
-                        asyncio.create_task(asyncio.to_thread(
-                            registrar_afogamento_online, uid_movedor,
-                            sala["partida_id"]))
-                elif tabuleiro.is_insufficient_material() \
-                        or tabuleiro.can_claim_fifty_moves() \
-                        or tabuleiro.can_claim_threefold_repetition():
-                    resultado = "empate"
-                if resultado:
-                    sala["encerrada"] = True
-                    if sala.get("ranqueada") and not sala.get("ranqueada_creditada"):
-                        sala["ranqueada_creditada"] = True
-                        res = ["empate", "empate"] if resultado == "empate" else \
-                            (["vitoria", "derrota"] if resultado == "mate_brancas"
-                             else ["derrota", "vitoria"])
-                        asyncio.create_task(_finalizar_ranqueada(sala, res))
-                    if not sala["recompensada"] and \
-                            len(tabuleiro.move_stack) >= ONLINE_MIN_LANCES:
-                        sala["recompensada"] = True
-                        for i in (0, 1):
-                            if resultado == "empate":
-                                res_i = "empate"
-                            elif (resultado == "mate_brancas") == (i == 0):
-                                res_i = "vitoria"
-                            else:
-                                res_i = "derrota"
-                            asyncio.create_task(_recompensar(
-                                sala["jogadores"][i], sala["uids"][i],
-                                sala["partida_id"], "online", res_i))
-                confirmacao = {"tipo": "lance_confirmado", "de": de, "para": para,
-                               "promocao": nome_promocao if eh_promocao else "",
-                               "fen": tabuleiro.fen(), "resultado": resultado}
-                for jogador in sala["jogadores"]:
-                    if jogador is not None:
-                        await enviar(jogador, confirmacao)
+                if cor is None:
+                    await enviar(ws, {"tipo": "erro",
+                                      "mensagem": "Nao estas nesta sala"})
+                else:
+                    erro = await _aplicar_lance(
+                        codigo, sala, 0 if cor else 1,
+                        dados.get("de"), dados.get("para"),
+                        str(dados.get("promocao", "dama")).lower())
+                    if erro:
+                        await enviar(ws, {"tipo": "erro",
+                                          "mensagem": erro})
             estado.update(codigo=codigo, cor=cor, uid=uid)
     except websockets.ConnectionClosed:
         pass
     finally:
-        fila_ranqueada[:] = [e for e in fila_ranqueada if e["ws"] is not ws]
+        _remover_da_fila(fila_ranqueada, ws)
+        _remover_da_fila(fila_classico, ws)
         conexoes.pop(ws, None)
         _remover_presenca(ws, estado)
         await _cancelar_convites_do_uid(estado.get("uid"))
@@ -664,16 +760,39 @@ async def tratar(ws):
                     and len(sala["tabuleiro"].move_stack) >= ABANDONO_MIN_LANCES:
                 sala["recompensada"] = True
                 for i, jogador in enumerate(sala["jogadores"]):
-                    if jogador is not None:
+                    if jogador is not None and _pode_recompensar(sala, i):
                         asyncio.create_task(_recompensar(
                             jogador, sala["uids"][i], sala["partida_id"],
                             "online", "vitoria"))
+            if sala["iniciou"] and not sala["encerrada"] \
+                    and not sala.get("ranqueada"):
+                # Abandono casual: piedade conta derrota/vitoria so
+                # com partida de verdade (>= ONLINE_MIN_LANCES);
+                # abandonar no lance 1 nao farma piedade nem reseta.
+                if len(sala["tabuleiro"].move_stack) >= ONLINE_MIN_LANCES:
+                    saiu = 0 if cor else 1
+                    res = ["derrota", "vitoria"] if saiu == 0 \
+                        else ["vitoria", "derrota"]
+                    _agendar_piedade(sala, res, "")
+            revanche = sala.get("revanche")
+            if revanche:
+                sala["revanche"] = None
+                tarefa = revanche.get("tarefa")
+                if tarefa:
+                    tarefa.cancel()
+                for jogador in sala["jogadores"]:
+                    if jogador is not None:
+                        await enviar(jogador, {
+                            "tipo": "revanche_recusada",
+                            "motivo": "oponente_saiu",
+                            "mensagem": "O oponente saiu."})
             if sala["iniciou"]:
                 sala["encerrada"] = True  # sem reconexao: quem saiu, perdeu a sala
             for jogador in sala["jogadores"]:
                 if jogador is not None:
                     await enviar(jogador, {"tipo": "oponente_saiu"})
             if all(j is None for j in sala["jogadores"]):
+                _cancelar_bot(sala)
                 del salas[codigo]
 
 def _casa_valida(casa):
@@ -1825,41 +1944,1011 @@ def _captura_do_lance(tabuleiro, lance):
     return {"capturada": capturada,
             "capturante": _NOMES_PECA_CHESS[capturante.piece_type]}
 
-async def _tentar_parear_ranqueada():
-    """FIFO simples: os dois primeiros da fila jogam (sem faixa de
-    patente na v1 — com poucos jogadores, esperar faixa mataria a
-    fila; revisitar quando houver massa). Cor sorteada."""
-    while len(fila_ranqueada) >= 2 and len(salas) < MAX_SALAS:
-        a = fila_ranqueada.pop(0)
-        b = fila_ranqueada.pop(0)
-        if a["uid"] == b["uid"]:  # nao joga contra si mesmo
-            fila_ranqueada.insert(0, a)
+# ================= Filas (classico/ranqueada), bot disfarcado,
+# piedade, anti-farm e revanche =================
+# Pareamento: reais FIFO primeiro (sem faixa de patente na v1 —
+# com poucos jogadores, esperar faixa mataria a fila). Fila sem par
+# apos a espera curta pareia contra um BOT DO SERVIDOR disfarcado
+# de jogador comum: nick plausivel (sem "bot", sem reservar nick
+# unico no registro), genero/nivel/patente/skins equipadas no
+# perfil do oponente (mesmos campos do perfil publico de um real),
+# estilo e forca proprios, delay humano variado. NENHUMA flag de
+# bot vai no protocolo visivel; a flag fica so em sala["bot"]
+# (interno). O bot joga com python-chess no servidor (busca
+# material/posicional com alfa-beta; profundidade e erro conforme
+# a forca, que segue a patente com variacao) e os lances dele
+# passam pelo MESMO _aplicar_lance do humano (regras, promocao,
+# fim, recompensa, eventos).
+#
+# Anti-farm da ranqueada contra bot (o bot nao pode virar fabrica
+# de patente): no maximo BOT_RANQUEADA_MAX_DIA partidas CREDITADAS
+# por dia contra bot (contador persistido em progresso/{uid} +
+# memoria) e pontos positivos (vitoria/empate) capados em
+# BOT_RANQUEADA_TETO_PONTOS por partida; derrota credita normal
+# (pela formula comum). Acima do teto diario a partida joga igual,
+# so nao credita (motivo generico teto_diario, sem revelar bot).
+#
+# Piedade: sequencia de >= PIEDADE_LIMIAR resultados ruins no
+# multiplayer (derrota, ou empate por afogamento SOFRIDO — rei do
+# jogador afogado; empate comum nao incrementa nem reseta) faz o
+# proximo bot vir bem mais fraco (forca minima, patente exibida
+# baixa) e com espera menor, ate uma vitoria resetar a sequencia.
+# Persistido em progresso/{uid}.sequencia_derrotas (+ memoria pra
+# sem-backend/convidado com uid). Abandono so conta com partida de
+# verdade (>= ONLINE_MIN_LANCES meios-lances), pra nao farmar
+# piedade abandonando no lance 1. Singleplayer nao entra aqui.
+ESPERA_BOT_CLASSICO_SEG = 6.0    # fila casual sem par -> bot
+ESPERA_BOT_RANQUEADA_SEG = 10.0  # fila ranqueada sem par -> bot
+PIEDADE_LIMIAR = 6
+PIEDADE_ESPERA_FATOR = 0.35      # espera do bot com piedade ativa
+BOT_RANQUEADA_MAX_DIA = 3        # partidas creditadas/dia contra bot
+BOT_RANQUEADA_TETO_PONTOS = 30   # teto de pontos positivos vs bot
+BOT_DELAY_MIN_SEG = 0.7          # delay "humano" do lance do bot
+BOT_DELAY_MAX_SEG = 3.2
+REVANCHE_VALIDADE_SEG = 60
+REVANCHE_BOT_DELAY_SEG = 1.5     # bot "pensa" antes de aceitar
+_piedade_memoria = {}            # uid -> sequencia (espelho/fallback)
+_piedade_processadas = set()     # (uid, partida_id) ja contados
+_bot_ranqueada_dia_memoria = {}  # (dia, uid) -> creditadas hoje
+_bot_ranqueada_processadas = set()
+
+def _perfil_publico_sync(uid, nome, genero, com_skins=True):
+    """Perfil que o oponente ve: nome/genero/nivel/patente/skins
+    equipadas. Real e bot usam os MESMOS campos (disfarce). Sem
+    uid/backend: base nivel 0/Escravo, sem inventar progresso."""
+    genero = "F" if str(genero).upper() == "F" else "M"
+    patente = patente_de_pontos(0, genero)
+    perfil = {"nome": nome, "genero": genero, "nivel": 0,
+              "patente": patente["nome"],
+              "patente_rotulo": patente["rotulo"],
+              "patente_indice": patente["indice"],
+              "skins_equipadas": {}}
+    if not uid:
+        return perfil
+    sa = _service_account()
+    if sa is None:
+        return perfil
+    try:
+        carteira = _ler_doc(sa, f"carteiras/{uid}") or {}
+        perfil["nivel"] = nivel_de_xp(int(carteira.get("xp") or 0))
+        ranqueada = _ler_doc(sa, f"ranqueada/{uid}")
+        if ranqueada is not None:
+            patente = patente_de_pontos(
+                int(ranqueada.get("pontos") or 0), genero)
+            perfil.update(patente=patente["nome"],
+                          patente_rotulo=patente["rotulo"],
+                          patente_indice=patente["indice"])
+        if com_skins:
+            equipadas = {}
+            for skin_id, campos in _listar_docs(
+                    sa, f"inventarios/{uid}/skins"):
+                if campos.get("equipada") and campos.get("peca") \
+                        and not skin_id.startswith("padrao_"):
+                    equipadas[campos["peca"]] = skin_id
+            perfil["skins_equipadas"] = equipadas
+    except Exception as e:
+        print("perfil publico falhou:", type(e).__name__, e)
+    return perfil
+
+def _pode_recompensar(sala, indice):
+    """Recompensa online da sala: classico so conta Google
+    (convidado/anonimo joga sem recompensa); demais salas como
+    antes (qualquer uid autenticado)."""
+    if not sala["uids"][indice]:
+        return False
+    if sala.get("classico"):
+        provedores = sala.get("provedores") or ["", ""]
+        return provedores[indice] == "google.com"
+    return True
+
+def _sair_sala_encerrada(ws, estado):
+    """Solta a conexao de uma sala ja encerrada (indo pra fila/
+    sala nova). Sala encerrada com o outro ainda dentro fica pra
+    revanche dele; vazia (ou so o bot) e apagada."""
+    codigo = estado.get("codigo")
+    if not codigo:
+        return
+    sala = salas.get(codigo)
+    estado["codigo"] = None
+    estado["cor"] = None
+    if sala is None or not sala["encerrada"]:
+        return
+    for i, jogador in enumerate(sala["jogadores"]):
+        if jogador is ws:
+            sala["jogadores"][i] = None
+    if all(j is None for j in sala["jogadores"]):
+        _cancelar_bot(sala)
+        salas.pop(codigo, None)
+
+def _cancelar_tarefa(tarefa):
+    if tarefa is None:
+        return
+    try:
+        atual = asyncio.current_task()
+    except RuntimeError:
+        atual = None
+    if tarefa is not atual and not tarefa.done():
+        tarefa.cancel()
+
+def _remover_da_fila(fila, ws=None, entrada=None):
+    """Remove entrada(s) da fila e cancela o timer do bot."""
+    removidas = [e for e in fila
+                 if e is entrada or (ws is not None and e["ws"] is ws)]
+    for e in removidas:
+        fila.remove(e)
+        _cancelar_tarefa(e.get("tarefa_bot"))
+    return bool(removidas)
+
+def _remover_uid_das_filas(uid):
+    for fila in (fila_classico, fila_ranqueada):
+        for e in [x for x in fila if uid and x["uid"] == uid]:
+            _remover_da_fila(fila, entrada=e)
+
+async def _nova_entrada_fila(ws, estado, uid, provedor, perfil, modo):
+    """Entrada de fila com perfil publico e sequencia de piedade
+    lidos do servidor (base do pareamento e do bot disfarcado)."""
+    publico = await asyncio.to_thread(
+        _perfil_publico_sync, uid, perfil["nome"], perfil["genero"])
+    sequencia = await asyncio.to_thread(_ler_piedade_sync, uid) \
+        if uid else 0
+    estado["nome"] = perfil["nome"]
+    estado["genero"] = perfil["genero"]
+    return {"ws": ws, "estado": estado, "uid": uid,
+            "provedor": provedor, "nome": perfil["nome"],
+            "genero": perfil["genero"], "perfil": publico,
+            "patente_indice": publico["patente_indice"],
+            "nivel": publico["nivel"],
+            "piedade_seq": sequencia, "modo": modo,
+            "desde": time.time(), "tarefa_bot": None}
+
+def _montar_sala_fila(lados, modo, bot=None):
+    """lados = [brancas, pretas], cada um {ws|None, uid, perfil,
+    provedor, estado?}. Cria a sala iniciada; quem chama avisa."""
+    codigo = novo_codigo()
+    sala = {"jogadores": [lados[0]["ws"], lados[1]["ws"]],
+            "perfis": [lados[0]["perfil"], lados[1]["perfil"]],
+            "uids": [lados[0]["uid"], lados[1]["uid"]],
+            "provedores": [lados[0].get("provedor", ""),
+                           lados[1].get("provedor", "")],
+            "ranqueada": modo == "ranqueada",
+            "ranqueada_creditada": False,
+            "classico": modo == "classico",
+            "bot": bot, "revanche": None, "abandono": False,
+            "capturas": [[], []],
+            "partida_id": secrets.token_hex(16),
+            "recompensada": False, "tabuleiro": chess.Board(),
+            "iniciou": True, "encerrada": False}
+    salas[codigo] = sala
+    return codigo, sala
+
+async def _avisar_pareado(codigo, sala, lados, modo):
+    for i, lado in enumerate(lados):
+        if lado["ws"] is None:
+            continue
+        estado = lado.get("estado") or conexoes.get(lado["ws"])
+        if estado is not None:
+            _remover_presenca(lado["ws"], estado)
+            estado.update(codigo=codigo, cor=(i == 0),
+                          uid=lado["uid"])
+        await enviar(lado["ws"], {
+            "tipo": f"{modo}_pareado", "codigo": codigo,
+            "cor": "brancas" if i == 0 else "pretas",
+            "pronta": True, "fen": sala["tabuleiro"].fen(),
+            "partida_id": sala["partida_id"],
+            **info_sala(sala, i)})
+
+async def _tentar_parear(fila, modo):
+    """FIFO: pareia os dois primeiros reais compativeis (mesmo uid
+    nao joga contra si; convidado sem uid pareia normal)."""
+    while len(fila) >= 2 and len(salas) < MAX_SALAS:
+        par = None
+        for i in range(len(fila)):
+            for j in range(i + 1, len(fila)):
+                a, b = fila[i], fila[j]
+                if a["uid"] and a["uid"] == b["uid"]:
+                    continue
+                if a["estado"].get("codigo") is not None \
+                        or b["estado"].get("codigo") is not None:
+                    continue
+                par = (a, b)
+                break
+            if par:
+                break
+        if par is None:
             return
-        codigo = novo_codigo()
-        a_brancas = secrets.choice([True, False])
-        ordem = [a, b] if a_brancas else [b, a]  # [brancas, pretas]
-        sala = {"jogadores": [ordem[0]["ws"], ordem[1]["ws"]],
-                "perfis": [{"nome": ordem[0]["nome"],
-                            "genero": ordem[0]["genero"]},
-                           {"nome": ordem[1]["nome"],
-                            "genero": ordem[1]["genero"]}],
-                "uids": [ordem[0]["uid"], ordem[1]["uid"]],
-                "ranqueada": True, "ranqueada_creditada": False,
-                "capturas": [[], []],
-                "partida_id": secrets.token_hex(16),
-                "recompensada": False,
-                "tabuleiro": chess.Board(),
-                "iniciou": True, "encerrada": False}
-        salas[codigo] = sala
-        for i, entrada in enumerate(ordem):
-            entrada["estado"].update(codigo=codigo, cor=(i == 0),
-                                     uid=entrada["uid"])
-            await enviar(entrada["ws"], {
-                "tipo": "ranqueada_pareado", "codigo": codigo,
-                "cor": "brancas" if i == 0 else "pretas",
-                "pronta": True, "fen": sala["tabuleiro"].fen(),
-                "partida_id": sala["partida_id"],
-                **info_sala(sala, i)})
+        a, b = par
+        _remover_da_fila(fila, entrada=a)
+        _remover_da_fila(fila, entrada=b)
+        ordem = [a, b] if secrets.choice([True, False]) else [b, a]
+        lados = [{"ws": e["ws"], "uid": e["uid"],
+                  "perfil": e["perfil"], "provedor": e["provedor"],
+                  "estado": e["estado"]} for e in ordem]
+        codigo, sala = _montar_sala_fila(lados, modo)
+        await _avisar_pareado(codigo, sala, lados, modo)
+
+async def _tentar_parear_ranqueada():
+    await _tentar_parear(fila_ranqueada, "ranqueada")
+
+async def _tentar_parear_classico():
+    await _tentar_parear(fila_classico, "classico")
+
+def _espera_bot(entrada, modo):
+    base = ESPERA_BOT_CLASSICO_SEG if modo == "classico" \
+        else ESPERA_BOT_RANQUEADA_SEG
+    if entrada.get("piedade_seq", 0) >= PIEDADE_LIMIAR:
+        base *= PIEDADE_ESPERA_FATOR
+    return base
+
+def _agendar_bot_fila(entrada, modo):
+    """Timer do bot disfarcado: se a entrada seguir na fila sem
+    par apos a espera, pareia contra bot. Pareou/saiu: no-op."""
+    fila = fila_classico if modo == "classico" else fila_ranqueada
+    async def esperar():
+        try:
+            await asyncio.sleep(_espera_bot(entrada, modo))
+            while entrada in fila:
+                if entrada["estado"].get("codigo") is not None:
+                    _remover_da_fila(fila, entrada=entrada)
+                    return
+                if len(salas) < MAX_SALAS:
+                    await _criar_partida_bot(entrada, modo)
+                    return
+                await asyncio.sleep(2)
+        except asyncio.CancelledError:
+            pass
+    entrada["tarefa_bot"] = asyncio.create_task(esperar())
+
+# --- Perfil do bot disfarcado ---
+_BOT_NICKS_BASE = [
+    "Lucas", "Ana", "Pedro", "Maria", "Joao", "Rafa", "Bia", "Leo",
+    "Gabi", "Thiago", "Larissa", "Felipe", "Camila", "Bruno",
+    "Juliana", "Caio", "Duda", "Enzo", "Alice", "Miguel", "Sophia",
+    "Arthur", "Helena", "Davi", "Laura", "Manuela", "Heitor",
+    "Gabriel", "Samuel", "Lorena", "Ryan", "Yasmin", "Vitor",
+    "Nathan", "Pietra", "Kaua", "Agatha", "Otavio", "Maya",
+    "Enrico", "Liz", "Ravi", "Noah", "Theo", "Ayla", "Gael",
+    "Breno", "Melissa", "Igor", "Talita", "Renan", "Diego",
+    "Rodrigo", "Aline", "Marcos", "Andre", "Carla", "Fabio",
+    "Renata", "Gustavo", "Tatiane", "Leandro", "Vanessa",
+    "Cristina", "Eduardo", "Mariana", "Vinicius", "Beatriz",
+    "Matheus", "Amanda", "Ricardo", "Leticia", "DarkLord",
+    "Shadow", "Fenix", "Lobo", "Tigre", "Falcao", "Raio", "Noite",
+    "Vortex", "Pixel", "Neon", "Raven", "Wolf", "Dragon", "Knight",
+    "Rainha", "Mestre", "Lenda", "Fera", "Astro", "Cometa",
+    "Panda", "Lince", "Jaguar", "Coruja", "Aguia", "Falcon",
+]
+_BOT_ESTILOS = ["defensivo", "agressivo", "posicional", "erratico",
+                "tatico", "calmo"]
+
+def _gerar_nick_bot(evitar=()):
+    """Nick plausivel 3-8, sem 'bot', fora dos nomes em uso agora.
+    Nao reserva nada no registro de nomes (unicidade e dos reais)."""
+    em_uso = {str(n).lower() for n in evitar}
+    for sala in salas.values():
+        for perfil in sala["perfis"]:
+            if perfil:
+                em_uso.add(perfil["nome"].lower())
+    for fila in (fila_classico, fila_ranqueada):
+        for e in fila:
+            em_uso.add(e["nome"].lower())
+    for estado in conexoes.values():
+        if estado.get("nome"):
+            em_uso.add(estado["nome"].lower())
+    for _tentativa in range(200):
+        base = _rng.choice(_BOT_NICKS_BASE)
+        sorteio = _rng.random()
+        if sorteio < 0.35:
+            nick = base
+        elif sorteio < 0.7:
+            nick = f"{base}{_rng.randint(2, 99)}"
+        elif sorteio < 0.85:
+            nick = f"{base}_{_rng.choice('abcdefghjkmnpqrstuvwxyz')}"
+        else:
+            nick = f"{base}{_rng.choice(['x', 'z', '07', '10', '99', 'pro', 'gg'])}"
+        if not NOME_RE.match(nick) or "bot" in nick.lower():
+            continue
+        if nick.lower() in em_uso:
+            continue
+        return nick
+    return f"Jogador{_rng.randint(100, 999)}"[:8]
+
+def _nick_bot_livre_sync(nick):
+    """True se o nick nao e de conta registrada (consulta, sem
+    reservar). Sem backend/erro: True (nao trava o pareamento)."""
+    sa = _service_account()
+    if sa is None:
+        return True
+    try:
+        return _resolver_nick(sa, nick) is None
+    except Exception:
+        return True
+
+def _gerar_bot(entrada, modo, nick):
+    """(perfil_publico, interno) do bot: patente perto da do
+    jogador (classico/convidado: faixa baixa-media), nivel e skins
+    coerentes com a patente, estilo e forca com variacao. Piedade
+    ativa: patente exibida baixa e forca minima."""
+    piedade = entrada.get("piedade_seq", 0) >= PIEDADE_LIMIAR
+    indice_jogador = int(entrada.get("patente_indice") or 0)
+    if piedade:
+        indice = max(0, indice_jogador - _rng.randint(8, 16))
+        indice = min(indice, _rng.randint(0, 5))
+        forca = _rng.uniform(0.03, 0.16)
+    elif modo == "ranqueada":
+        indice = max(0, min(PATENTE_INDICE_MAXIMO,
+                            indice_jogador + _rng.randint(-3, 3)))
+        forca = 0.10 + 0.82 * (indice / PATENTE_INDICE_MAXIMO) \
+            + _rng.uniform(-0.09, 0.09)
+    else:
+        # Classico: acompanha o jogador se ele tem patente, senao
+        # faixa baixa-media variada (convidado nao enfrenta mestre).
+        if indice_jogador > 0:
+            indice = max(0, min(PATENTE_INDICE_MAXIMO,
+                                indice_jogador + _rng.randint(-4, 2)))
+        else:
+            indice = _rng.randint(0, 14)
+        forca = 0.08 + 0.78 * (indice / PATENTE_INDICE_MAXIMO) \
+            + _rng.uniform(-0.10, 0.10)
+    forca = max(0.03, min(0.97, forca))
+    genero = _rng.choice(["M", "F"])
+    patente = patente_de_pontos(limiar_patente(indice), genero)
+    nivel = max(0, min(80, round(indice * 0.75
+                                 + _rng.uniform(-2, 6))))
+    # Skins equipadas conforme patente: baixa padrao; alta pode ter
+    # as de Natal (as unicas alem do padrao hoje).
+    skins = {}
+    if indice >= 30:
+        skins = {"dama": "natal_dama", "rei": "natal_rei"}
+    elif indice >= 21 and _rng.random() < 0.6:
+        peca = _rng.choice(["dama", "rei"])
+        skins = {peca: f"natal_{peca}"}
+    perfil = {"nome": nick, "genero": genero, "nivel": nivel,
+              "patente": patente["nome"],
+              "patente_rotulo": patente["rotulo"],
+              "patente_indice": indice, "skins_equipadas": skins}
+    interno = {"estilo": _rng.choice(_BOT_ESTILOS), "forca": forca,
+               "patente_indice": indice, "piedade": piedade,
+               "tarefa": None, "indice": None}
+    return perfil, interno
+
+async def _criar_partida_bot(entrada, modo):
+    fila = fila_classico if modo == "classico" else fila_ranqueada
+    if entrada not in fila \
+            or entrada["estado"].get("codigo") is not None:
+        return False
+    nick = _gerar_nick_bot(evitar=[entrada["nome"]])
+    for _tentativa in range(3):
+        if await asyncio.to_thread(_nick_bot_livre_sync, nick):
+            break
+        nick = _gerar_nick_bot(evitar=[entrada["nome"], nick])
+    if entrada not in fila \
+            or entrada["estado"].get("codigo") is not None:
+        return False
+    _remover_da_fila(fila, entrada=entrada)
+    perfil_bot, interno = _gerar_bot(entrada, modo, nick)
+    humano = {"ws": entrada["ws"], "uid": entrada["uid"],
+              "perfil": entrada["perfil"],
+              "provedor": entrada["provedor"],
+              "estado": entrada["estado"]}
+    bot_lado = {"ws": None, "uid": None, "perfil": perfil_bot,
+                "provedor": "", "estado": None}
+    lados = [humano, bot_lado] if secrets.choice([True, False]) \
+        else [bot_lado, humano]
+    codigo, sala = _montar_sala_fila(lados, modo, bot=interno)
+    interno["indice"] = 0 if lados[0] is bot_lado else 1
+    await _avisar_pareado(codigo, sala, lados, modo)
+    interno["tarefa"] = asyncio.create_task(_loop_bot(codigo))
+    return True
+
+def _cancelar_bot(sala):
+    bot = sala.get("bot")
+    if bot:
+        _cancelar_tarefa(bot.get("tarefa"))
+        bot["tarefa"] = None
+
+# --- Motor do bot: material + posicional, alfa-beta ---
+_VALOR_PECA_MOTOR = {chess.PAWN: 100, chess.KNIGHT: 320,
+                     chess.BISHOP: 330, chess.ROOK: 500,
+                     chess.QUEEN: 900, chess.KING: 0}
+# Tabelas posicionais simples (perspectiva das brancas, a8..h1).
+_PST = {
+    chess.PAWN: [0,0,0,0,0,0,0,0, 5,10,10,-20,-20,10,10,5,
+                 5,-5,-10,0,0,-10,-5,5, 0,0,0,20,20,0,0,0,
+                 5,5,10,25,25,10,5,5, 10,10,20,30,30,20,10,10,
+                 50,50,50,50,50,50,50,50, 0,0,0,0,0,0,0,0],
+    chess.KNIGHT: [-50,-40,-30,-30,-30,-30,-40,-50,
+                   -40,-20,0,5,5,0,-20,-40,
+                   -30,5,10,15,15,10,5,-30,
+                   -30,0,15,20,20,15,0,-30,
+                   -30,5,15,20,20,15,5,-30,
+                   -30,0,10,15,15,10,0,-30,
+                   -40,-20,0,0,0,0,-20,-40,
+                   -50,-40,-30,-30,-30,-30,-40,-50],
+    chess.BISHOP: [-20,-10,-10,-10,-10,-10,-10,-20,
+                   -10,5,0,0,0,0,5,-10,
+                   -10,10,10,10,10,10,10,-10,
+                   -10,0,10,10,10,10,0,-10,
+                   -10,5,5,10,10,5,5,-10,
+                   -10,0,5,10,10,5,0,-10,
+                   -10,0,0,0,0,0,0,-10,
+                   -20,-10,-10,-10,-10,-10,-10,-20],
+    chess.ROOK: [0,0,5,10,10,5,0,0, -5,0,0,0,0,0,0,-5,
+                 -5,0,0,0,0,0,0,-5, -5,0,0,0,0,0,0,-5,
+                 -5,0,0,0,0,0,0,-5, -5,0,0,0,0,0,0,-5,
+                 5,10,10,10,10,10,10,5, 0,0,5,10,10,5,0,0],
+    chess.QUEEN: [-20,-10,-10,-5,-5,-10,-10,-20,
+                  -10,0,5,0,0,5,0,-10,
+                  -10,5,5,5,5,5,5,-10,
+                  0,0,5,5,5,5,0,-5,
+                  -5,0,5,5,5,5,0,-5,
+                  -10,0,5,5,5,5,0,-10,
+                  -10,0,0,0,0,0,0,-10,
+                  -20,-10,-10,-5,-5,-10,-10,-20],
+    chess.KING: [20,30,10,0,0,10,30,20, 20,20,0,0,0,0,20,20,
+                 -10,-20,-20,-20,-20,-20,-20,-10,
+                 -20,-30,-30,-40,-40,-30,-30,-20,
+                 -30,-40,-40,-50,-50,-40,-40,-30,
+                 -30,-40,-40,-50,-50,-40,-40,-30,
+                 -30,-40,-40,-50,-50,-40,-40,-30,
+                 -30,-40,-40,-50,-50,-40,-40,-30],
+}
+
+def _avaliar_motor(tabuleiro, estilo):
+    """Centipeoes da perspectiva de quem move (negamax)."""
+    total = 0
+    for tipo_peca, valor in _VALOR_PECA_MOTOR.items():
+        pst = _PST[tipo_peca]
+        for casa in tabuleiro.pieces(tipo_peca, chess.WHITE):
+            total += valor + pst[chess.square_mirror(casa)]
+        for casa in tabuleiro.pieces(tipo_peca, chess.BLACK):
+            total -= valor + pst[casa]
+    if estilo in ("defensivo", "calmo"):
+        # Escudo de peoes ao redor do rei vale mais.
+        for cor, sinal in ((chess.WHITE, 1), (chess.BLACK, -1)):
+            rei = tabuleiro.king(cor)
+            if rei is None:
+                continue
+            escudo = sum(1 for casa in chess.SquareSet(
+                chess.BB_KING_ATTACKS[rei])
+                if tabuleiro.piece_at(casa) == chess.Piece(
+                    chess.PAWN, cor))
+            total += sinal * 12 * escudo
+    elif estilo in ("agressivo", "tatico"):
+        # Pecas atacando a vizinhanca do rei inimigo valem mais.
+        for cor, sinal in ((chess.WHITE, 1), (chess.BLACK, -1)):
+            rei_inimigo = tabuleiro.king(not cor)
+            if rei_inimigo is None:
+                continue
+            zona = chess.BB_KING_ATTACKS[rei_inimigo] \
+                | chess.BB_SQUARES[rei_inimigo]
+            pressao = 0
+            for casa in chess.SquareSet(zona):
+                if tabuleiro.attackers(cor, casa):
+                    pressao += 1
+            total += sinal * 7 * pressao
+    return total if tabuleiro.turn == chess.WHITE else -total
+
+def _ordenar_lances_motor(tabuleiro, lances):
+    def chave(lance):
+        pontos = 0
+        capturada = tabuleiro.piece_at(lance.to_square)
+        if capturada:
+            capturante = tabuleiro.piece_at(lance.from_square)
+            pontos += 10 * _VALOR_PECA_MOTOR[capturada.piece_type] \
+                - _VALOR_PECA_MOTOR[capturante.piece_type] // 10
+        if lance.promotion:
+            pontos += _VALOR_PECA_MOTOR[lance.promotion]
+        return -pontos
+    return sorted(lances, key=chave)
+
+def _busca_motor(tabuleiro, profundidade, alfa, beta, estilo,
+                 contador, limite_nos=70000):
+    contador[0] += 1
+    if tabuleiro.is_checkmate():
+        return -100000 - profundidade * 100
+    if tabuleiro.is_stalemate() \
+            or tabuleiro.is_insufficient_material() \
+            or tabuleiro.can_claim_fifty_moves() \
+            or tabuleiro.can_claim_threefold_repetition():
+        return 0
+    if profundidade == 0 or contador[0] > limite_nos:
+        return _avaliar_motor(tabuleiro, estilo)
+    melhor = -10 ** 9
+    for lance in _ordenar_lances_motor(
+            tabuleiro, list(tabuleiro.legal_moves)):
+        tabuleiro.push(lance)
+        pontos = -_busca_motor(tabuleiro, profundidade - 1,
+                                -beta, -alfa, estilo, contador,
+                                limite_nos)
+        tabuleiro.pop()
+        if pontos > melhor:
+            melhor = pontos
+        if melhor > alfa:
+            alfa = melhor
+        if alfa >= beta:
+            break
+    return melhor
+
+def _escolher_lance_bot(tabuleiro, interno):
+    """Lance legal do bot conforme forca/estilo, ou None sem
+    lances. Forca baixa = busca rasa + tolerancia/blunder altos
+    (erra como humano fraco); forca alta = busca funda, quase
+    sempre o melhor lance que enxerga."""
+    lances = list(tabuleiro.legal_moves)
+    if not lances:
+        return None
+    forca = float(interno.get("forca", 0.4))
+    estilo = interno.get("estilo", "posicional")
+    # Blunder ocasional dos fracos (nunca dos fortes).
+    prob_blunder = max(0.0, (1.0 - forca) * 0.16 - 0.02)
+    if estilo == "erratico":
+        prob_blunder += 0.05
+    if _rng.random() < prob_blunder:
+        return _rng.choice(lances)
+    profundidade = 1 if forca < 0.30 else 2 if forca < 0.72 else 3
+    contador = [0]
+    avaliados = []
+    for lance in _ordenar_lances_motor(tabuleiro, lances):
+        tabuleiro.push(lance)
+        if tabuleiro.is_checkmate():
+            # Mate na raiz vale mais que mate forcado mais fundo
+            # (a busca pontua mate futuro em ~100000+profundidade).
+            pontos = 101000 + profundidade * 100
+        else:
+            pontos = -_busca_motor(
+                tabuleiro, profundidade - 1, -10 ** 9, 10 ** 9,
+                estilo, contador)
+            # Vieses de estilo na raiz (pequenos: nao trocam peca
+            # de graca so pelo estilo, mas mudam o gosto).
+            if estilo in ("agressivo", "tatico"):
+                if tabuleiro.is_check():
+                    pontos += 25
+            if estilo == "defensivo" and tabuleiro.is_castling(
+                    tabuleiro.peek()):
+                pontos += 35
+            if estilo == "posicional" and lance.to_square in (
+                    chess.D4, chess.E4, chess.D5, chess.E5,
+                    chess.C4, chess.F4, chess.C5, chess.F5):
+                pontos += 12
+            if estilo == "erratico":
+                pontos += _rng.uniform(-70, 70)
+        tabuleiro.pop()
+        avaliados.append((pontos, lance))
+    avaliados.sort(key=lambda item: -item[0])
+    melhor = avaliados[0][0]
+    # Mate forcado avistado: nao "erra" o mate.
+    if melhor >= 99000:
+        return avaliados[0][1]
+    tolerancia = (1.0 - forca) ** 1.5 * 340
+    if estilo == "erratico":
+        tolerancia += 90
+    candidatos = [(pontos, lance) for pontos, lance in avaliados
+                  if melhor - pontos <= tolerancia]
+    if len(candidatos) == 1:
+        return candidatos[0][1]
+    pesos = [2.718281828 ** (-(melhor - pontos) / 55.0)
+             for pontos, _lance in candidatos]
+    return _rng.choices([lance for _p, lance in candidatos],
+                        weights=pesos)[0]
+
+def _delay_bot(interno):
+    forca = float(interno.get("forca", 0.4))
+    minimo = BOT_DELAY_MIN_SEG
+    maximo = max(minimo, BOT_DELAY_MAX_SEG)
+    delay = _rng.uniform(minimo, maximo) * (0.75 + 0.5 * forca)
+    if interno.get("estilo") == "erratico" and _rng.random() < 0.25:
+        delay *= 0.45  # as vezes joga quase no impulso
+    return delay
+
+async def _loop_bot(codigo):
+    """Task do bot da sala: espera o turno, pensa (delay humano),
+    calcula fora do event loop e joga pelo mesmo caminho do
+    humano. Abandono/fim/revanche encerram o loop."""
+    try:
+        while True:
+            sala = salas.get(codigo)
+            if sala is None or sala["encerrada"] or not sala.get("bot"):
+                return
+            bot = sala["bot"]
+            indice = bot["indice"]
+            turno_bot = sala["tabuleiro"].turn == (
+                chess.WHITE if indice == 0 else chess.BLACK)
+            if not turno_bot:
+                await asyncio.sleep(0.15)
+                continue
+            await asyncio.sleep(_delay_bot(bot))
+            sala = salas.get(codigo)
+            if sala is None or sala["encerrada"]:
+                return
+            tabuleiro = sala["tabuleiro"].copy()
+            if tabuleiro.turn != (chess.WHITE if indice == 0
+                                  else chess.BLACK):
+                continue
+            lance = await asyncio.to_thread(
+                _escolher_lance_bot, tabuleiro, bot)
+            sala = salas.get(codigo)
+            if sala is None or sala["encerrada"] or lance is None:
+                return
+            if lance not in sala["tabuleiro"].legal_moves:
+                continue
+            promocao = {chess.QUEEN: "dama", chess.ROOK: "torre",
+                        chess.BISHOP: "bispo",
+                        chess.KNIGHT: "cavalo"}.get(
+                            lance.promotion, "dama")
+            de = [chess.square_file(lance.from_square),
+                  7 - chess.square_rank(lance.from_square)]
+            para = [chess.square_file(lance.to_square),
+                    7 - chess.square_rank(lance.to_square)]
+            await _aplicar_lance(codigo, sala, indice, de, para,
+                                 promocao)
+    except asyncio.CancelledError:
+        pass
+
+# --- Piedade e anti-farm (persistencia em progresso/{uid}) ---
+def _ler_piedade_sync(uid):
+    if not uid:
+        return 0
+    sa = _service_account()
+    if sa is not None:
+        try:
+            progresso = _ler_doc(sa, f"progresso/{uid}")
+            if progresso is not None:
+                valor = int(progresso.get("sequencia_derrotas") or 0)
+                _piedade_memoria[uid] = valor
+                return valor
+        except Exception as e:
+            print("ler piedade falhou:", type(e).__name__, e)
+    return int(_piedade_memoria.get(uid, 0))
+
+def _atualizar_piedade_sync(uid, partida_id, resultado,
+                            afogamento_sofrido=False):
+    """Atualiza a sequencia: derrota ou afogamento sofrido +1,
+    vitoria zera, empate comum mantem. Idempotente por partida."""
+    if not uid:
+        return 0
+    chave = (uid, partida_id)
+    if chave in _piedade_processadas:
+        return int(_piedade_memoria.get(uid, 0))
+    _piedade_processadas.add(chave)
+    if len(_piedade_processadas) > 20000:
+        _piedade_processadas.clear()
+        _piedade_processadas.add(chave)
+    ruim = resultado == "derrota" or (
+        resultado == "empate" and afogamento_sofrido)
+    if not ruim and resultado != "vitoria":
+        return _ler_piedade_sync(uid)
+    sa = _service_account()
+    if sa is None:
+        atual = int(_piedade_memoria.get(uid, 0))
+        novo = 0 if resultado == "vitoria" else atual + 1
+        _piedade_memoria[uid] = novo
+        return novo
+    agora = time.time()
+    def funcao(ler, listar, ler_bruto):
+        tx_id = _id_deterministico(uid, "piedade", partida_id)
+        progresso = dict(ler(f"progresso/{uid}") or {}, uid=uid)
+        atual = int(progresso.get("sequencia_derrotas") or 0)
+        if ler(f"transacoes/{tx_id}") is not None:
+            return atual, []
+        novo = 0 if resultado == "vitoria" else atual + 1
+        progresso["sequencia_derrotas"] = novo
+        return novo, [
+            _write_doc(f"progresso/{uid}", progresso),
+            _write_tx(tx_id, uid, "piedade", "multiplayer", agora,
+                      partida_id=partida_id, resultado=resultado,
+                      sequencia=novo)]
+    try:
+        novo = _executar_transacao(sa, funcao)
+        _piedade_memoria[uid] = int(novo)
+        return int(novo)
+    except Exception as e:
+        print("atualizar piedade falhou:", type(e).__name__, e)
+        atual = int(_piedade_memoria.get(uid, 0))
+        novo = 0 if resultado == "vitoria" else atual + 1
+        _piedade_memoria[uid] = novo
+        return novo
+
+def _agendar_piedade(sala, resultados, detalhe_fim):
+    """Agenda a atualizacao de piedade dos humanos da sala
+    (detalhe_fim="afogamento": quem esta na vez no fim sofreu)."""
+    for i in (0, 1):
+        uid = sala["uids"][i]
+        if not uid:
+            continue
+        afogamento = detalhe_fim == "afogamento" and \
+            sala["tabuleiro"].turn == (
+                chess.WHITE if i == 0 else chess.BLACK)
+        asyncio.create_task(asyncio.to_thread(
+            _atualizar_piedade_sync, uid, sala["partida_id"],
+            resultados[i], afogamento))
+
+def _consumir_credito_bot_ranqueada(uid, partida_id):
+    """(permitido, motivo): consome 1 dos BOT_RANQUEADA_MAX_DIA
+    creditos diarios contra bot. Idempotente por partida."""
+    if not uid:
+        return False, "sem_login"
+    if partida_id in _bot_ranqueada_processadas:
+        return True, ""
+    dia = _dia_utc(time.time())
+    chave = (dia, uid)
+    sa = _service_account()
+    if sa is None:
+        if _bot_ranqueada_dia_memoria.get(chave, 0) \
+                >= BOT_RANQUEADA_MAX_DIA:
+            return False, "teto_diario"
+        _bot_ranqueada_dia_memoria[chave] = \
+            _bot_ranqueada_dia_memoria.get(chave, 0) + 1
+        _bot_ranqueada_processadas.add(partida_id)
+        return True, ""
+    agora = time.time()
+    def funcao(ler, listar, ler_bruto):
+        tx_id = _id_deterministico(uid, "bot_ranqueada_dia",
+                                   partida_id)
+        progresso = dict(ler(f"progresso/{uid}") or {}, uid=uid)
+        if ler(f"transacoes/{tx_id}") is not None:
+            return True, []
+        hoje = int(progresso.get("bot_ranqueada_hoje") or 0) \
+            if progresso.get("bot_ranqueada_dia") == dia else 0
+        if hoje >= BOT_RANQUEADA_MAX_DIA:
+            return False, []
+        progresso.update(bot_ranqueada_dia=dia,
+                         bot_ranqueada_hoje=hoje + 1)
+        return True, [
+            _write_doc(f"progresso/{uid}", progresso),
+            _write_tx(tx_id, uid, "bot_ranqueada_dia", "ranqueada",
+                      agora, partida_id=partida_id)]
+    try:
+        permitido = _executar_transacao(sa, funcao)
+    except Exception as e:
+        print("anti-farm bot falhou:", type(e).__name__, e)
+        return False, "backend_indisponivel"
+    if permitido:
+        _bot_ranqueada_processadas.add(partida_id)
+        _bot_ranqueada_dia_memoria[chave] = \
+            _bot_ranqueada_dia_memoria.get(chave, 0) + 1
+        return True, ""
+    return False, "teto_diario"
+
+def _aplicar_teto_bot_ranqueada(detalhe):
+    """Capa pontos positivos contra bot em
+    BOT_RANQUEADA_TETO_PONTOS, mantendo base+bonus+ajuste==total.
+    Derrota credita normal (sem teto)."""
+    if detalhe["resultado"] == "derrota":
+        return detalhe
+    if detalhe["total"] <= BOT_RANQUEADA_TETO_PONTOS:
+        return detalhe
+    excesso = detalhe["total"] - BOT_RANQUEADA_TETO_PONTOS
+    detalhe = dict(detalhe)
+    detalhe["ajuste_resultado"] -= excesso
+    detalhe["total"] = BOT_RANQUEADA_TETO_PONTOS
+    return detalhe
+
+# --- Lance compartilhado (humano e bot) ---
+async def _aplicar_lance(codigo, sala, indice, de_bruto, para_bruto,
+                         nome_promocao):
+    """Valida e aplica um lance do lado `indice` (0 brancas,
+    1 pretas). Devolve mensagem de erro ou None (confirmacao ja
+    enviada pros humanos da sala). Fim de partida dispara
+    ranqueada/recompensa/piedade/eventos como antes."""
+    tabuleiro = sala["tabuleiro"]
+    if sala["encerrada"]:
+        return "Partida encerrada"
+    if not sala["iniciou"]:
+        return "Oponente ainda nao entrou"
+    if tabuleiro.turn != (chess.WHITE if indice == 0 else chess.BLACK):
+        return "Nao e teu turno"
+    try:
+        de = _casa_valida(de_bruto); para = _casa_valida(para_bruto)
+        eh_promocao = _eh_promocao(tabuleiro, de, para)
+        if eh_promocao and nome_promocao not in PROMOCOES:
+            return "Promocao invalida"
+        lance = chess.Move(
+            para_casa(de[0], de[1]), para_casa(para[0], para[1]),
+            promotion=PROMOCOES[nome_promocao] if eh_promocao else None)
+    except (KeyError, IndexError, TypeError, ValueError):
+        return "Lance malformado"
+    if lance not in tabuleiro.legal_moves:
+        return "Lance ilegal"
+    if sala.get("ranqueada"):
+        # Historico de capturas derivado do tabuleiro DO SERVIDOR
+        # (nunca do cliente): alimenta base/bonus da ranqueada.
+        captura = _captura_do_lance(tabuleiro, lance)
+        if captura:
+            sala["capturas"][indice].append(captura)
+    tabuleiro.push(lance)
+    resultado = ""
+    detalhe_fim = ""
+    if tabuleiro.is_checkmate():
+        resultado = "mate_brancas" if tabuleiro.turn == chess.BLACK \
+            else "mate_pretas"
+    elif tabuleiro.is_stalemate():
+        resultado = "empate"
+        detalhe_fim = "afogamento"
+        # Quem moveu afogou o rei inimigo (evento afogar_rei);
+        # minimo de lances anti-farm, idempotente por partida.
+        uid_movedor = sala["uids"][indice]
+        if uid_movedor and len(tabuleiro.move_stack) \
+                >= ONLINE_MIN_LANCES:
+            asyncio.create_task(asyncio.to_thread(
+                registrar_afogamento_online, uid_movedor,
+                sala["partida_id"]))
+    elif tabuleiro.is_insufficient_material() \
+            or tabuleiro.can_claim_fifty_moves() \
+            or tabuleiro.can_claim_threefold_repetition():
+        resultado = "empate"
+    if resultado:
+        sala["encerrada"] = True
+        sala["detalhe_fim"] = detalhe_fim
+        res = ["empate", "empate"] if resultado == "empate" else \
+            (["vitoria", "derrota"] if resultado == "mate_brancas"
+             else ["derrota", "vitoria"])
+        if sala.get("ranqueada") \
+                and not sala.get("ranqueada_creditada"):
+            sala["ranqueada_creditada"] = True
+            asyncio.create_task(_finalizar_ranqueada(sala, res))
+        else:
+            _agendar_piedade(sala, res, detalhe_fim)
+        if not sala["recompensada"] and \
+                len(tabuleiro.move_stack) >= ONLINE_MIN_LANCES:
+            sala["recompensada"] = True
+            for i in (0, 1):
+                if _pode_recompensar(sala, i):
+                    asyncio.create_task(_recompensar(
+                        sala["jogadores"][i], sala["uids"][i],
+                        sala["partida_id"], "online", res[i]))
+    confirmacao = {"tipo": "lance_confirmado", "de": de, "para": para,
+                   "promocao": nome_promocao if eh_promocao else "",
+                   "fen": tabuleiro.fen(), "resultado": resultado}
+    for jogador in sala["jogadores"]:
+        if jogador is not None:
+            await enviar(jogador, confirmacao)
+    return None
+
+# --- Revanche (casual: personalizada/amigos/classico, incl. bot) ---
+async def _tratar_revanche(ws, estado, dados):
+    codigo = estado.get("codigo")
+    sala = salas.get(codigo) if codigo else None
+    meu = None
+    if sala is not None:
+        for i, jogador in enumerate(sala["jogadores"]):
+            if jogador is ws:
+                meu = i
+    if sala is None or meu is None:
+        await enviar(ws, {"tipo": "revanche_recusada",
+                          "motivo": "sem_partida",
+                          "mensagem": "Sem partida pra revanche."})
+        return
+    if sala.get("ranqueada"):
+        # Ranqueada nunca tem revanche (nem contra bot): fila de
+        # novo, pareamento novo.
+        await enviar(ws, {"tipo": "revanche_recusada",
+                          "motivo": "ranqueada",
+                          "mensagem": "Ranqueada nao tem revanche. Entra na fila de novo pra proxima."})
+        return
+    if not sala["encerrada"]:
+        await enviar(ws, {"tipo": "revanche_recusada",
+                          "motivo": "partida_em_andamento",
+                          "mensagem": "Termina a partida primeiro."})
+        return
+    outro = 1 - meu
+    if dados.get("tipo") == "revanche_pedir":
+        pendente = sala.get("revanche")
+        if pendente and pendente["de"] == outro:
+            # Os dois pediram: aceita direto.
+            await _aceitar_revanche(codigo, sala)
+            return
+        if pendente and pendente["de"] == meu:
+            return  # ja pediu, esperando resposta/expiracao
+        sala["revanche"] = {
+            "de": meu,
+            "tarefa": asyncio.create_task(
+                _expirar_revanche(codigo, sala))}
+        nome = (sala["perfis"][meu] or {}).get("nome", "Jogador")
+        if sala.get("bot") and sala["bot"]["indice"] == outro:
+            # Bot disfarcado aceita a revanche apos uma pausa
+            # humana (mesmo oponente, cores trocadas).
+            asyncio.create_task(_responder_revanche_bot(codigo, sala))
+        elif sala["jogadores"][outro] is not None:
+            await enviar(sala["jogadores"][outro], {
+                "tipo": "revanche_pedido", "de_nome": nome,
+                "codigo": codigo})
+        else:
+            sala["revanche"] = None
+            await enviar(ws, {"tipo": "revanche_recusada",
+                              "motivo": "oponente_saiu",
+                              "mensagem": "O oponente saiu."})
+        return
+    # revanche_responder
+    pendente = sala.get("revanche")
+    if not pendente or pendente["de"] != outro:
+        await enviar(ws, {"tipo": "revanche_recusada",
+                          "motivo": "sem_pedido",
+                          "mensagem": "Nenhum pedido de revanche pendente."})
+        return
+    if dados.get("aceitar") is True:
+        if sala["jogadores"][outro] is None and not sala.get("bot"):
+            _cancelar_tarefa(pendente.get("tarefa"))
+            sala["revanche"] = None
+            await enviar(ws, {"tipo": "revanche_recusada",
+                              "motivo": "oponente_saiu",
+                              "mensagem": "O oponente saiu."})
+            return
+        await _aceitar_revanche(codigo, sala)
+    else:
+        _cancelar_tarefa(pendente.get("tarefa"))
+        sala["revanche"] = None
+        for jogador in sala["jogadores"]:
+            if jogador is not None:
+                await enviar(jogador, {
+                    "tipo": "revanche_recusada", "motivo": "recusada",
+                    "mensagem": "Revanche recusada."})
+
+async def _expirar_revanche(codigo, sala):
+    try:
+        await asyncio.sleep(REVANCHE_VALIDADE_SEG)
+    except asyncio.CancelledError:
+        return
+    if salas.get(codigo) is not sala or not sala.get("revanche"):
+        return
+    sala["revanche"] = None
+    for jogador in sala["jogadores"]:
+        if jogador is not None:
+            await enviar(jogador, {
+                "tipo": "revanche_recusada", "motivo": "expirada",
+                "mensagem": "Pedido de revanche expirou."})
+
+async def _responder_revanche_bot(codigo, sala):
+    await asyncio.sleep(REVANCHE_BOT_DELAY_SEG)
+    if salas.get(codigo) is not sala or not sala.get("revanche"):
+        return
+    await _aceitar_revanche(codigo, sala)
+
+async def _aceitar_revanche(codigo_antigo, sala_antiga):
+    """Nova sala casual com os mesmos jogadores, cores trocadas."""
+    pendente = sala_antiga.get("revanche") or {}
+    _cancelar_tarefa(pendente.get("tarefa"))
+    sala_antiga["revanche"] = None
+    bot = sala_antiga.get("bot")
+    if bot:
+        _cancelar_bot(sala_antiga)
+    # Lados novos: quem era brancas vira pretas e vice-versa.
+    lados = []
+    for novo_indice, velho_indice in enumerate((1, 0)):
+        ws_lado = sala_antiga["jogadores"][velho_indice]
+        lados.append({
+            "ws": ws_lado, "uid": sala_antiga["uids"][velho_indice],
+            "perfil": sala_antiga["perfis"][velho_indice],
+            "provedor": (sala_antiga.get("provedores")
+                         or ["", ""])[velho_indice],
+            "estado": conexoes.get(ws_lado) if ws_lado else None})
+    modo = "classico" if sala_antiga.get("classico") else "casual"
+    novo_bot = None
+    if bot:
+        novo_bot = dict(bot, tarefa=None)
+        novo_bot["indice"] = 0 if bot["indice"] == 1 else 1
+    codigo, sala = _montar_sala_fila(
+        lados, "classico" if modo == "classico" else "casual",
+        bot=novo_bot)
+    if modo != "classico":
+        sala["classico"] = False
+    # Sala antiga sai de cena (os dois ja estao na nova).
+    salas.pop(codigo_antigo, None)
+    for i, lado in enumerate(lados):
+        if lado["ws"] is None:
+            continue
+        estado = lado.get("estado") or conexoes.get(lado["ws"])
+        if estado is not None:
+            _remover_presenca(lado["ws"], estado)
+            estado.update(codigo=codigo, cor=(i == 0),
+                          uid=lado["uid"])
+        await enviar(lado["ws"], {
+            "tipo": "revanche_aceita", "codigo": codigo,
+            "cor": "brancas" if i == 0 else "pretas",
+            "pronta": True, "fen": sala["tabuleiro"].fen(),
+            "partida_id": sala["partida_id"],
+            **info_sala(sala, i)})
+    if novo_bot:
+        novo_bot["tarefa"] = asyncio.create_task(_loop_bot(codigo))
 
 
 def _finalizar_abandono(sala, saiu):
@@ -1869,6 +2958,7 @@ def _finalizar_abandono(sala, saiu):
         return False
     sala["ranqueada_creditada"] = True
     sala["encerrada"] = True
+    sala["abandono"] = True
     res = ["derrota", "vitoria"] if saiu == 0 else ["vitoria", "derrota"]
     asyncio.create_task(_finalizar_ranqueada(sala, res))
     return True
@@ -1894,13 +2984,17 @@ async def _encerrar_gracioso():
     conectados = empate (ninguem abandonou, o servidor caiu)."""
     tarefas = []
     for sala in list(salas.values()):
+        _cancelar_bot(sala)
         if not sala.get("ranqueada") or not sala["iniciou"] \
                 or sala["encerrada"] or sala.get("ranqueada_creditada"):
             continue
         sala["ranqueada_creditada"] = True
         sala["encerrada"] = True
         presentes = [j is not None for j in sala["jogadores"]]
-        if presentes == [True, False]:
+        if sala.get("bot"):
+            # O lado vazio e o bot, nao abandono: empate pro humano.
+            res = ["empate", "empate"]
+        elif presentes == [True, False]:
             res = ["vitoria", "derrota"]
         elif presentes == [False, True]:
             res = ["derrota", "vitoria"]
@@ -1921,15 +3015,32 @@ async def _finalizar_ranqueada(sala, resultados):
         hoje = _dia_utc(time.time())
         for chave in [c for c in _pares_ranqueada_hoje if c[0] != hoje]:
             del _pares_ranqueada_hoje[chave]
-    chave_par = (_dia_utc(time.time()),) + tuple(sorted(uids))
-    partidas_par = _pares_ranqueada_hoje.get(chave_par, 0)
-    _pares_ranqueada_hoje[chave_par] = partidas_par + 1
-    teto_par = partidas_par >= RANQUEADA_TETO_PAR_DIA
+    # Teto por par so vale entre reais (bot nao tem uid e tem o
+    # anti-farm proprio, abaixo).
+    teto_par = False
+    if all(uids):
+        chave_par = (_dia_utc(time.time()),) + tuple(sorted(uids))
+        partidas_par = _pares_ranqueada_hoje.get(chave_par, 0)
+        _pares_ranqueada_hoje[chave_par] = partidas_par + 1
+        teto_par = partidas_par >= RANQUEADA_TETO_PAR_DIA
+    contra_bot = bool(sala.get("bot"))
     for i in (0, 1):
+        if not uids[i]:
+            continue  # lado do bot: nada a creditar nem avisar
         detalhe = calcular_pontos_ranqueada(
             sala["capturas"][i], sala["capturas"][1 - i], resultados[i])
+        if contra_bot:
+            detalhe = _aplicar_teto_bot_ranqueada(detalhe)
         if teto_par:
             credito = {"creditado": False, "motivo": "teto_par_dia",
+                       "pontos_antes": None, "pontos_totais": None,
+                       "patente_antes": None, "patente_depois": None}
+        elif contra_bot and not (await asyncio.to_thread(
+                _consumir_credito_bot_ranqueada, uids[i],
+                sala["partida_id"]))[0]:
+            # Anti-farm: ja creditou o teto diario contra bot.
+            # Motivo generico (nao revela que era bot).
+            credito = {"creditado": False, "motivo": "teto_diario",
                        "pontos_antes": None, "pontos_totais": None,
                        "patente_antes": None, "patente_depois": None}
         else:
@@ -1947,6 +3058,13 @@ async def _finalizar_ranqueada(sala, resultados):
                               "cor": "brancas" if i == 0 else "pretas",
                               "oponente": sala["perfis"][1 - i],
                               **detalhe, **credito})
+    # Piedade: abandono com partida curta nao incrementa nem
+    # reseta (anti-farm de piedade); o resto conta normal.
+    if not (sala.get("abandono")
+            and len(sala["tabuleiro"].move_stack)
+            < ONLINE_MIN_LANCES):
+        _agendar_piedade(sala, resultados,
+                         sala.get("detalhe_fim", ""))
 
 
 async def _recompensar(ws, uid, partida_id, origem, resultado, dificuldade="medio"):
@@ -2008,8 +3126,10 @@ async def _recompensar(ws, uid, partida_id, origem, resultado, dificuldade="medi
 # chave (env CHESSLANDS_DEV_CHAVE, hmac.compare_digest, rate-limit
 # 5/min por conexao e por IP) e emite token de sessao assinado
 # HMAC com a propria chave, expira em 2h, guardado pelo painel em
-# sessionStorage. Sem env: /dev responde 503 e login dev responde
-# painel_desativado.
+# sessionStorage. Sem CHESSLANDS_DEV_CHAVE: /dev responde 404
+# generico e o login dev responde chave_invalida (nada revela o
+# painel). CHESSLANDS_DEV_CAMINHO opcional move o painel pra um
+# caminho secreto e torna /dev 404 sempre (ver processar_http).
 
 presenca = {}   # uid -> set de ws de presenca (menu online)
 convites = {}   # convite_id -> {de_uid, para_uid, nomes, expira_em}
@@ -2034,6 +3154,8 @@ MENSAGENS_MOTIVO = {
     "auto_pedido": "Nao da pra adicionar voce mesmo.",
     "pedido_inexistente": "Pedido nao existe mais.",
     "alvo_offline": "Amigo offline agora.",
+    "offline": "Amigo offline agora.",
+    "em_partida": "Ja esta em partida agora.",
     "alvo_indisponivel": "Amigo indisponivel agora.",
     "convite_pendente": "Ja existe convite pendente entre voces.",
     "convite_expirado": "Convite expirado.",
@@ -2299,6 +3421,34 @@ def _remover_presenca(ws, estado):
 
 def _online(uid):
     return bool(presenca.get(uid))
+
+def _uid_online(uid):
+    """Online = presenca OU qualquer conexao viva da conta
+    (conexao de partida/fila tambem e estar online)."""
+    if not uid:
+        return False
+    if presenca.get(uid):
+        return True
+    return any(estado.get("uid") == uid
+               for estado in conexoes.values())
+
+def _uid_em_partida(uid):
+    """Uid em sala iniciada e nao encerrada, ou com conexao de
+    presenca presa a uma sala em andamento."""
+    if not uid:
+        return False
+    for sala in salas.values():
+        if sala["iniciou"] and not sala["encerrada"] \
+                and uid in sala["uids"]:
+            return True
+    for ws in presenca.get(uid, ()):
+        estado = conexoes.get(ws)
+        codigo = estado.get("codigo") if estado else None
+        sala = salas.get(codigo) if codigo else None
+        if sala is not None and sala["iniciou"] \
+                and not sala["encerrada"]:
+            return True
+    return False
 
 async def _push_uid(uid, dados):
     for ws in list(presenca.get(uid, ())):
@@ -2643,18 +3793,20 @@ def _coletar_missao(sa, uid, missao_id):
 
 
 # --- Gacha ---
-# Preco por giro: 100 gratis OU 10 paga (debita so a moeda
-# escolhida, sem conversao). Pesos por raridade renormalizados
-# entre as raridades presentes no pool; dentro da raridade, as
-# skins dividem o peso igualmente. Duplicata vira compensacao em
-# gratis pela raridade. Pool = GACHA_POOL explicito + skins
-# nao-padrao ativas do catalogo da loja que nao estejam listadas
-# (skin nova na loja entra no gacha sem mexer aqui; pra tirar do
-# gacha mantendo na loja, listar com "ativo": False).
+# Preco por giro: 100 gratis OU 10 paga (debita SO a moeda
+# escolhida, sem conversao). Tabela EXATA do dono (soma 100):
+#   Dama de Natal 5% | Rei de Natal 5% | 3 ChessCoins (paga) 5% |
+#   10 gratis 32% | 25 gratis 20% | 35 gratis 15% |
+#   50 gratis 10% | 100 gratis 8%.
+# Premio de moeda credita na moeda sorteada; skin nova entra no
+# cofre, duplicata vira compensacao em gratis pela raridade
+# (existente). giro_id idempotente. GACHA_POOL segue como catalogo
+# das skins concediveis (nome/peca/raridade pra _skin_info); a
+# tabela de premios e GACHA_TABELA — skin nova so entra no gacha
+# com linha explicita aqui (chance e decisao de economia, nao
+# efeito colateral de entrar na loja).
 GACHA_PRECO_GRATIS = 100
 GACHA_PRECO_PAGA = 10
-GACHA_PESOS_RARIDADE = {"normal": 50, "verde": 25, "azul": 15,
-                        "roxo": 6, "dourado": 3, "vermelho": 1}
 GACHA_COMPENSACAO = {"normal": 25, "verde": 50, "azul": 100,
                      "roxo": 200, "dourado": 250, "vermelho": 500}
 GACHA_POOL = [
@@ -2665,64 +3817,78 @@ GACHA_POOL = [
      "peca": "rei", "raridade": "dourado", "pack": "natal",
      "ativo": True},
 ]
+# tipo: skin | gratis | paga. chance = peso (soma 100).
+GACHA_TABELA = [
+    {"tipo": "skin", "skin_id": "natal_dama", "quantidade": 1,
+     "chance": 5},
+    {"tipo": "skin", "skin_id": "natal_rei", "quantidade": 1,
+     "chance": 5},
+    {"tipo": "paga", "nome": "3 ChessCoins", "quantidade": 3,
+     "raridade": "dourado", "chance": 5},
+    {"tipo": "gratis", "nome": "10 GoldCoins", "quantidade": 10,
+     "raridade": "normal", "chance": 32},
+    {"tipo": "gratis", "nome": "25 GoldCoins", "quantidade": 25,
+     "raridade": "normal", "chance": 20},
+    {"tipo": "gratis", "nome": "35 GoldCoins", "quantidade": 35,
+     "raridade": "verde", "chance": 15},
+    {"tipo": "gratis", "nome": "50 GoldCoins", "quantidade": 50,
+     "raridade": "azul", "chance": 10},
+    {"tipo": "gratis", "nome": "100 GoldCoins", "quantidade": 100,
+     "raridade": "roxo", "chance": 8},
+]
 GIRO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
 def _pool_gacha():
-    """[{skin_id,nome,peca,raridade,pack,chance_pct}] com chance
-    renormalizada (soma 100 entre as skins do pool)."""
-    pool = {}
+    """Tabela publica completa: [{tipo, skin_id?, nome, raridade,
+    quantidade, chance, chance_pct, peso, peca?, pack?}] com
+    soma de chances = 100. Nome/peca/raridade da skin vem do
+    catalogo da loja (fonte da verdade) com fallback no pool."""
     catalogo = _itens_catalogo_loja()
-    for entrada in GACHA_POOL:
-        if entrada.get("ativo", True) is not True:
-            continue
-        sid = entrada["skin_id"]
-        item = catalogo.get(sid, {})
-        pool[sid] = {
-            "skin_id": sid,
-            "nome": item.get("nome") or entrada.get("nome", sid),
-            "peca": item.get("peca") or entrada["peca"],
-            "raridade": normalizar_raridade(
-                entrada.get("raridade") or item.get("raridade"))
-                or "normal",
-            "pack": item.get("pack") or entrada.get("pack", "")}
-    listadas = {e["skin_id"] for e in GACHA_POOL}
-    for sid, item in catalogo.items():
-        if sid not in listadas and item.get("ativo") is True:
-            pool[sid] = {"skin_id": sid, "nome": item["nome"],
-                         "peca": item["peca"],
-                         "raridade": item["raridade"],
-                         "pack": item["pack"]}
-    por_raridade = {}
-    for entrada in pool.values():
-        por_raridade.setdefault(entrada["raridade"], []).append(entrada)
-    peso_total = sum(GACHA_PESOS_RARIDADE.get(r, 0)
-                     for r in por_raridade)
+    skins = {e["skin_id"]: e for e in GACHA_POOL
+             if e.get("ativo", True) is True}
     saida = []
-    for raridade, entradas in por_raridade.items():
-        peso = GACHA_PESOS_RARIDADE.get(raridade, 0)
-        chance = (100.0 * peso / peso_total / len(entradas)) \
-            if peso_total else 0.0
-        for entrada in entradas:
-            saida.append(dict(entrada, chance_pct=round(chance, 2)))
-    saida.sort(key=lambda e: (RARIDADES.index(e["raridade"]),
-                              e["skin_id"]))
+    for linha in GACHA_TABELA:
+        item = {"tipo": linha["tipo"],
+                "quantidade": int(linha["quantidade"]),
+                "chance": int(linha["chance"]),
+                "chance_pct": float(linha["chance"]),
+                "peso": int(linha["chance"])}
+        if linha["tipo"] == "skin":
+            sid = linha["skin_id"]
+            base = skins.get(sid, {})
+            loja = catalogo.get(sid, {})
+            item.update(
+                skin_id=sid,
+                nome=loja.get("nome") or base.get("nome", sid),
+                peca=loja.get("peca") or base.get("peca", ""),
+                raridade=normalizar_raridade(
+                    base.get("raridade") or loja.get("raridade"))
+                    or "normal",
+                pack=loja.get("pack") or base.get("pack", ""))
+        else:
+            item.update(nome=linha["nome"],
+                        raridade=linha["raridade"])
+        saida.append(item)
     return saida
 
 def _dados_gacha_info():
+    pool = _pool_gacha()
     return {"preco_gratis": GACHA_PRECO_GRATIS,
             "preco_paga": GACHA_PRECO_PAGA,
-            "pool": _pool_gacha(),
+            "pool": pool,
+            "soma_chances": sum(e["chance"] for e in pool),
             "compensacao": dict(GACHA_COMPENSACAO)}
 
 def _sortear_gacha(pool):
-    """Sorteio no servidor com secrets, proporcional a chance."""
-    total = sum(int(round(e["chance_pct"] * 100)) for e in pool)
+    """Sorteio no servidor com secrets, proporcional ao peso
+    (chance). Pool da tabela soma 100."""
+    total = sum(int(e.get("peso", e.get("chance", 0))) for e in pool)
     if total <= 0:
         return None
     sorteio = secrets.randbelow(total)
     acumulado = 0
     for entrada in pool:
-        acumulado += int(round(entrada["chance_pct"] * 100))
+        acumulado += int(entrada.get("peso", entrada.get("chance", 0)))
         if sorteio < acumulado:
             return entrada
     return pool[-1]
@@ -2731,7 +3897,8 @@ def _girar_gacha(sa, uid, moeda, giro_id):
     """giro_id idempotente: repetir o mesmo giro_id devolve o
     mesmo resultado (guardado na transacao) sem debitar de novo.
     Saldo insuficiente nao grava nada — o mesmo giro_id pode ser
-    tentado de novo depois de recarregar."""
+    tentado de novo depois de recarregar. Debita so a moeda
+    escolhida; premio de moeda credita na moeda sorteada."""
     if moeda not in ("gratis", "paga"):
         return _sis(False, "moeda_invalida")
     if not GIRO_ID_RE.match(str(giro_id or "")):
@@ -2740,7 +3907,7 @@ def _girar_gacha(sa, uid, moeda, giro_id):
     pool = _pool_gacha()
     if not pool:
         return _sis(False, "backend_indisponivel",
-                    "Gacha sem skins no pool agora.")
+                    "Gacha indisponivel agora.")
     preco = GACHA_PRECO_GRATIS if moeda == "gratis" else GACHA_PRECO_PAGA
     agora = time.time()
     def funcao(ler, listar, ler_bruto):
@@ -2761,28 +3928,49 @@ def _girar_gacha(sa, uid, moeda, giro_id):
         entrada = _sortear_gacha(pool)
         inventario = listar(f"inventarios/{uid}/skins")
         tem = {doc_id for doc_id, _ in inventario}
-        duplicata = entrada["skin_id"] in tem
+        tipo_premio = entrada["tipo"]
+        quantidade = int(entrada.get("quantidade") or 0)
+        duplicata = tipo_premio == "skin" \
+            and entrada["skin_id"] in tem
         compensacao = GACHA_COMPENSACAO.get(
             entrada["raridade"], 0) if duplicata else 0
         nova[moeda] -= preco
+        premio_gratis = premio_paga = 0
+        if tipo_premio == "gratis":
+            premio_gratis = quantidade
+            nova["gratis"] += quantidade
+        elif tipo_premio == "paga":
+            premio_paga = quantidade
+            nova["paga"] += quantidade
         nova["gratis"] += compensacao
+        gratis_delta = premio_gratis + compensacao \
+            - (preco if moeda == "gratis" else 0)
+        paga_delta = premio_paga - (preco if moeda == "paga" else 0)
         dados = {"giro_id": giro_id, "moeda": moeda, "custo": preco,
-                 "skin_id": entrada["skin_id"], "nome": entrada["nome"],
-                 "peca": entrada["peca"],
+                 "tipo": tipo_premio, "premio_tipo": tipo_premio,
+                 "quantidade": quantidade,
+                 "moeda_premio": tipo_premio
+                 if tipo_premio in ("gratis", "paga") else "",
+                 "skin_id": entrada.get("skin_id", ""),
+                 "nome": entrada["nome"],
+                 "peca": entrada.get("peca", ""),
                  "raridade": entrada["raridade"],
+                 "chance": entrada.get("chance"),
                  "duplicata": duplicata,
                  "compensacao_gratis": compensacao,
+                 "gratis_delta": gratis_delta,
+                 "paga_delta": paga_delta,
                  "repetido": False}
         writes = [_write_carteira(uid, nova, agora),
                   _write_tx(tx_id, uid, "gacha_giro", "gacha", agora,
-                            gratis_delta=compensacao
-                            - (preco if moeda == "gratis" else 0),
-                            paga_delta=-(preco if moeda == "paga"
-                                         else 0),
-                            skin_id=entrada["skin_id"],
+                            gratis_delta=gratis_delta,
+                            paga_delta=paga_delta,
+                            skin_id=entrada.get("skin_id", ""),
+                            premio_tipo=tipo_premio,
+                            quantidade=quantidade,
                             giro_id=giro_id, moeda=moeda,
                             resultado_json=json.dumps(dados))]
-        if not duplicata:
+        if tipo_premio == "skin" and not duplicata:
             writes.append(_write_conceder_skin(
                 uid, entrada["skin_id"], agora))
         writes += _writes_padrao(
@@ -2793,21 +3981,34 @@ def _girar_gacha(sa, uid, moeda, giro_id):
 
 # --- Amigos (pedidos/amizades no Firestore; convite em memoria) ---
 def _dados_amigos(sa, uid):
+    """Amigos e pedidos com nivel/patente/online/em_partida
+    (perfil publico do servidor; presenca/partida em memoria)."""
+    def item(outro_uid, campos, extra):
+        perfil = _perfil_publico_sync(
+            outro_uid, campos.get("nome", ""),
+            campos.get("genero", "M"), com_skins=False)
+        dados = {"nome": campos.get("nome", ""),
+                 "genero": campos.get("genero", "M"),
+                 "nivel": perfil["nivel"],
+                 "patente": perfil["patente"],
+                 "patente_rotulo": perfil["patente_rotulo"],
+                 "patente_indice": perfil["patente_indice"],
+                 "online": _uid_online(outro_uid),
+                 "em_partida": _uid_em_partida(outro_uid)}
+        dados.update(extra)
+        return dados
     amigos = []
     for outro_uid, campos in _listar_docs(sa, f"amizades/{uid}/amigos"):
-        amigos.append({"nome": campos.get("nome", ""),
-                       "genero": campos.get("genero", "M"),
-                       "online": _online(outro_uid),
-                       "desde": int(campos.get("desde") or 0)})
+        amigos.append(item(outro_uid, campos,
+                           {"desde": int(campos.get("desde") or 0)}))
     recebidos, enviados = [], []
-    for _outro_uid, campos in _listar_docs(sa, f"pedidos/{uid}/itens"):
-        item = {"nome": campos.get("nome", ""),
-                "genero": campos.get("genero", "M"),
-                "criado_em": int(campos.get("criado_em") or 0)}
+    for outro_uid, campos in _listar_docs(sa, f"pedidos/{uid}/itens"):
+        entrada = item(outro_uid, campos, {
+            "criado_em": int(campos.get("criado_em") or 0)})
         if campos.get("direcao") == "recebida":
-            recebidos.append(item)
+            recebidos.append(entrada)
         else:
-            enviados.append(item)
+            enviados.append(entrada)
     amigos.sort(key=lambda a: a["nome"].lower())
     return {"amigos": amigos, "pedidos_recebidos": recebidos,
             "pedidos_enviados": enviados}
@@ -3331,10 +4532,15 @@ async def _expirar_convite(convite_id):
         "convite_id": convite_id, "motivo": "expirado"})
 
 def _ws_presenca_livre(uid):
-    """Conexao de presenca do uid fora de partida, ou None."""
+    """Conexao de presenca do uid fora de partida, ou None.
+    Sala encerrada (pos-partida/revanche) nao prende a presenca."""
     for ws in presenca.get(uid, ()):
         estado = conexoes.get(ws)
-        if estado is not None and estado.get("codigo") is None:
+        if estado is None:
+            continue
+        codigo = estado.get("codigo")
+        sala = salas.get(codigo) if codigo else None
+        if codigo is None or sala is None or sala["encerrada"]:
             return ws
     return None
 
@@ -3367,13 +4573,22 @@ async def _executar_convite(ws, estado, uid, acao, dados):
                         "Nao da pra convidar voce mesmo.")
         if not eh_amigo:
             return _sis(False, "nao_e_amigo")
-        if estado.get("codigo") is not None:
-            return _sis(False, "alvo_indisponivel",
+        codigo_atual = estado.get("codigo")
+        sala_atual = salas.get(codigo_atual) if codigo_atual else None
+        if (sala_atual is not None and sala_atual["iniciou"]
+                and not sala_atual["encerrada"]) \
+                or _uid_em_partida(uid):
+            return _sis(False, "em_partida",
                         "Sai da partida atual primeiro.")
+        if _uid_em_partida(outro_uid):
+            return _sis(False, "em_partida",
+                        "Teu amigo ja esta em partida agora.")
+        if not _uid_online(outro_uid):
+            return _sis(False, "offline",
+                        "Teu amigo esta offline agora.")
         if _ws_presenca_livre(outro_uid) is None:
-            return _sis(False, "alvo_offline"
-                        if not _online(outro_uid)
-                        else "alvo_indisponivel")
+            return _sis(False, "alvo_indisponivel",
+                        "Teu amigo esta indisponivel agora.")
         existente_id, existente = _convite_do_par(uid, outro_uid)
         if existente is not None:
             if existente["expira_em"] > agora:
@@ -3424,6 +4639,19 @@ async def _executar_convite(ws, estado, uid, acao, dados):
     if convite["expira_em"] <= agora:
         del convites[convite_id]
         return _sis(False, "convite_expirado")
+    if _uid_em_partida(uid) or _uid_em_partida(convite["de_uid"]):
+        del convites[convite_id]
+        return _sis(False, "em_partida",
+                    "Um de voces ja esta em partida agora.",
+                    pushes=[("uid", convite["de_uid"], {
+                        "tipo": "amigo_convite_recusado",
+                        "para_nome": convite["para_nome"],
+                        "convite_id": convite_id,
+                        "motivo": "em_partida"})])
+    if not _uid_online(convite["de_uid"]):
+        del convites[convite_id]
+        return _sis(False, "offline",
+                    "Teu amigo ficou offline agora.")
     if len(salas) >= MAX_SALAS:
         return _sis(False, "backend_indisponivel", "Servidor cheio.")
     ws_de = _ws_presenca_livre(convite["de_uid"])
@@ -3436,7 +4664,19 @@ async def _executar_convite(ws, estado, uid, acao, dados):
         return _sis(False, "alvo_indisponivel",
                     "O amigo nao esta mais disponivel.")
     del convites[convite_id]
-    codigo = novo_codigo()
+    _remover_uid_das_filas(uid)
+    _remover_uid_das_filas(convite["de_uid"])
+    for ws_lado in (ws_de, ws_para):
+        estado_lado = conexoes.get(ws_lado)
+        if estado_lado is not None:
+            _sair_sala_encerrada(ws_lado, estado_lado)
+    perfis_convite = {}
+    for uid_lado, nome_lado, genero_lado in (
+            (convite["de_uid"], convite["de_nome"],
+             convite["de_genero"]),
+            (uid, convite["para_nome"], convite["para_genero"])):
+        perfis_convite[uid_lado] = await asyncio.to_thread(
+            _perfil_publico_sync, uid_lado, nome_lado, genero_lado)
     de_brancas = secrets.choice([True, False])
     lados = [  # [brancas, pretas]
         {"ws": ws_de, "uid": convite["de_uid"],
@@ -3445,13 +4685,14 @@ async def _executar_convite(ws, estado, uid, acao, dados):
          "nome": convite["para_nome"], "genero": convite["para_genero"]}]
     if not de_brancas:
         lados.reverse()
+    codigo = novo_codigo()
     sala = {"jogadores": [lados[0]["ws"], lados[1]["ws"]],
-            "perfis": [{"nome": lados[0]["nome"],
-                        "genero": lados[0]["genero"]},
-                       {"nome": lados[1]["nome"],
-                        "genero": lados[1]["genero"]}],
+            "perfis": [perfis_convite[lados[0]["uid"]],
+                       perfis_convite[lados[1]["uid"]]],
             "uids": [lados[0]["uid"], lados[1]["uid"]],
-            "ranqueada": False, "capturas": [[], []],
+            "provedores": ["", ""],
+            "ranqueada": False, "classico": False, "bot": None,
+            "revanche": None, "abandono": False, "capturas": [[], []],
             "partida_id": secrets.token_hex(16),
             "recompensada": False, "tabuleiro": chess.Board(),
             "iniciou": True, "encerrada": False}
@@ -3478,7 +4719,10 @@ async def _executar_convite(ws, estado, uid, acao, dados):
 
 # --- Painel dev ---
 DEV_SESSAO_SEG = 2 * 3600
-DEV_LOGIN_MAX_MIN = 5
+DEV_LOGIN_MAX_MIN = 5       # tentativas/min por conexao e por IP
+DEV_LOGIN_MAX_10MIN = 15    # acima disso o IP bloqueia 10 min
+DEV_LOGIN_BLOQUEIO_SEG = 600
+_dev_login_bloqueio = {}    # ip -> epoch ate quando esta bloqueado
 
 def _chave_dev():
     return os.environ.get("CHESSLANDS_DEV_CHAVE", "") or ""
@@ -3510,20 +4754,30 @@ def _sessao_dev_valida(sessao):
     return hmac.compare_digest(assinatura, esperada)
 
 def _dev_rate_limit(estado, ip):
-    """True se estourou 5 tentativas/min (conexao ou IP). Registra
-    a tentativa atual."""
+    """True se estourou o limite de login dev. Registra a
+    tentativa atual. Forte: 5/min por conexao E por IP; 15 em
+    10 min pelo mesmo IP bloqueia o IP por 10 min (forca bruta
+    distribuida em conexoes novas nao passa)."""
     agora = time.time()
-    for lista in (estado["dev_tentativas"],
-                  _dev_login_ip.setdefault(ip, [])):
-        lista[:] = [t for t in lista if agora - t < 60]
+    if _dev_login_bloqueio.get(ip, 0) > agora:
+        return True
+    estado["dev_tentativas"][:] = [
+        t for t in estado["dev_tentativas"] if agora - t < 60]
+    tentativas_ip = _dev_login_ip.setdefault(ip, [])
+    tentativas_ip[:] = [t for t in tentativas_ip if agora - t < 600]
+    ultimo_minuto = sum(1 for t in tentativas_ip if agora - t < 60)
     estourou = len(estado["dev_tentativas"]) >= DEV_LOGIN_MAX_MIN \
-        or len(_dev_login_ip[ip]) >= DEV_LOGIN_MAX_MIN
+        or ultimo_minuto >= DEV_LOGIN_MAX_MIN \
+        or len(tentativas_ip) >= DEV_LOGIN_MAX_10MIN
     estado["dev_tentativas"].append(agora)
-    _dev_login_ip[ip].append(agora)
+    tentativas_ip.append(agora)
+    if len(tentativas_ip) >= DEV_LOGIN_MAX_10MIN:
+        _dev_login_bloqueio[ip] = agora + DEV_LOGIN_BLOQUEIO_SEG
     if len(_dev_login_ip) > 10000:  # poda IPs velhos
         for chave_ip in [k for k, v in _dev_login_ip.items()
-                         if not v or agora - v[-1] >= 60]:
+                         if not v or agora - v[-1] >= 600]:
             del _dev_login_ip[chave_ip]
+            _dev_login_bloqueio.pop(chave_ip, None)
     return estourou
 
 def _dev_resposta(ok, motivo="", mensagem="", dados=None, pushes=None):
@@ -3879,7 +5133,7 @@ async def _tratar_dev(ws, estado, dados):
     if acao == "login":
         chave = _chave_dev()
         if not chave:
-            resultado = _dev_resposta(False, "painel_desativado")
+            resultado = _dev_resposta(False, "chave_invalida")
         else:
             ip = ws.remote_address[0] if ws.remote_address else "?"
             if _dev_rate_limit(estado, ip):
@@ -3898,7 +5152,7 @@ async def _tratar_dev(ws, estado, dados):
                           "dados": resultado["dados"]})
         return
     if not _chave_dev():
-        resultado = _dev_resposta(False, "painel_desativado")
+        resultado = _dev_resposta(False, "sessao_invalida")
     elif not _sessao_dev_valida(dados.get("sessao")):
         resultado = _dev_resposta(False, "sessao_invalida")
     else:
