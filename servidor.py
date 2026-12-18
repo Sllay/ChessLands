@@ -96,6 +96,24 @@
 # o outro recebe revanche_pedido; {"tipo":"revanche_responder",
 # "aceitar":bool} -> revanche_aceita (nova sala, cores trocadas) ou
 # revanche_recusada (recusa/expiracao 60s). Ranqueada recusa sempre.
+# Reconexao/retomada: todo assento recebe "token_retomada" (segredo
+# so daquele assento; servidor guarda so o hash) nas mensagens de
+# entrada (sala/oponente_entrou/*_pareado/amigo_partida/
+# revanche_aceita). Queda de conexao NAO encerra a partida: o
+# assento fica reservado por JANELA_RETOMADA_SEG, o oponente recebe
+# oponente_desconectou e quem caiu volta com
+# {"tipo":"retomar","codigo":..,"token_retomada":..,"token":..?}
+# -> {"tipo":"partida_retomada", snapshot completo: fen, lances
+# [{de,para,promocao}], turno, cor, perfis/skins dos dois lados,
+# relogios (null: o jogo nao tem relogio), token_retomada NOVO
+# (rotaciona a cada retomada)} e o oponente recebe
+# oponente_reconectou. Token errado/assento ocupado/expirado/
+# partida encerrada -> {"tipo":"retomada_erro","motivo":..,
+# "mensagem":..} sem revelar o assento. Terceiro nunca ocupa
+# assento de partida iniciada (entrar so pega assento nunca
+# ocupado). So apos a janela expirar valem as regras antigas de
+# abandono (ranqueada/casual/recompensa/piedade). Sair de proposito
+# e {"tipo":"sair_partida"}: abandono imediato, sem janela.
 # GET /saude -> {"ok":true} (warmup do cliente, sem dados).
 #
 # Sistemas (eventos/missoes/gacha/amigos/correio/banimento) e painel
@@ -103,7 +121,7 @@
 # abaixo. Resumo: presenca via autenticar com nome/genero, acoes via
 # {"tipo":"sistema",...}, push pra conexao de presenca, painel em
 # GET /dev com API dev por WebSocket (chave CHESSLANDS_DEV_CHAVE).
-import asyncio, base64, contextlib, copy, hashlib, hmac, http.client, json, mimetypes, os, random, re, secrets, signal
+import asyncio, base64, contextlib, copy, gzip, hashlib, hmac, http.client, json, mimetypes, os, random, re, secrets, signal
 import threading, time, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -147,7 +165,7 @@ CABECALHOS_PROTEGIDOS = [("X-Robots-Tag", "noindex, nofollow"),
                          ("Referrer-Policy", "no-referrer")]
 
 def _resposta_404():
-    return _resposta_http(404, "ChessLands - nao encontrado",
+    return _resposta_http(404, "ChessLands - não encontrado",
                           cabecalhos=CABECALHOS_PROTEGIDOS)
 
 def _caminho_dev_secreto():
@@ -199,6 +217,38 @@ def _proxy_auth_helper(requisicao):
                                             "text/plain; charset=utf-8"))
     except Exception:
         return _resposta_http(502, "ChessLands - login indisponivel")
+
+def _resposta_estatica(requisicao, arquivo, tipo):
+    """Arquivo do shell com ETag forte + revalidacao barata (304)
+    e gzip de texto: visita repetida nao rebaixa o shell inteiro
+    (antes: no-cache sem ETag = download completo toda vez).
+    .gz irmao (wasm/js) continua servido como esta."""
+    gz = arquivo.with_name(arquivo.name + ".gz")
+    if not arquivo.is_file() and gz.is_file():
+        corpo = gz.read_bytes()
+        etag = '"' + hashlib.sha256(corpo).hexdigest()[:32] + '"'
+        if requisicao.headers.get("If-None-Match", "") == etag:
+            return Response(304, "Not Modified", Headers([
+                ("ETag", etag), ("Cache-Control", "no-cache")]), b"")
+        return _resposta_http(200, corpo, tipo, gzip_enc=True,
+                              cabecalhos=[("ETag", etag)])
+    if not arquivo.is_file():
+        return _resposta_404()
+    corpo = arquivo.read_bytes()
+    comprimido = False
+    if arquivo.suffix.lower() in (".html", ".js", ".json",
+                                  ".webmanifest", ".css") \
+            and "gzip" in requisicao.headers.get(
+                "Accept-Encoding", "").lower():
+        corpo = gzip.compress(corpo, compresslevel=6)
+        comprimido = True
+    etag = '"' + hashlib.sha256(corpo).hexdigest()[:32] + '"'
+    if requisicao.headers.get("If-None-Match", "") == etag:
+        return Response(304, "Not Modified", Headers([
+            ("ETag", etag), ("Cache-Control", "no-cache")]), b"")
+    return _resposta_http(200, corpo, tipo, gzip_enc=comprimido,
+                          cabecalhos=[("ETag", etag),
+                                      ("Vary", "Accept-Encoding")])
 
 def processar_http(conexao, requisicao):
     # None = deixa o upgrade WebSocket seguir; Response = responde HTTP puro.
@@ -255,17 +305,9 @@ def processar_http(conexao, requisicao):
     arquivo = (PASTA_WEB / caminho.lstrip("/")).resolve()
     if PASTA_WEB.resolve() not in arquivo.parents:
         return _resposta_404()
-    # .wasm vai comprimido no repo (limite de upload): serve .gz com
-    # Content-Encoding gzip, o navegador descomprime sozinho.
-    gz = arquivo.with_name(arquivo.name + ".gz")
-    if not arquivo.is_file() and gz.is_file():
-        tipo = TIPOS_EXTRA.get(arquivo.suffix.lower()) or "application/octet-stream"
-        return _resposta_http(200, gz.read_bytes(), tipo, gzip_enc=True)
-    if not arquivo.is_file():
-        return _resposta_404()
     tipo = TIPOS_EXTRA.get(arquivo.suffix.lower()) \
         or mimetypes.guess_type(arquivo.name)[0] or "application/octet-stream"
-    return _resposta_http(200, arquivo.read_bytes(), tipo)
+    return _resposta_estatica(requisicao, arquivo, tipo)
 
 MAX_MSG = 16384        # bytes por mensagem (token ~1 KB; correio dev)
 MAX_SALAS = 200
@@ -308,6 +350,143 @@ def info_sala(sala, meu_indice):
         "genero_brancas": perfis[0]["genero"] if perfis[0] else "M",
         "genero_pretas": perfis[1]["genero"] if perfis[1] else "M",
     }
+
+JANELA_RETOMADA_SEG = 180  # assento reservado apos queda (3 min)
+
+def _garantir_retomada(sala):
+    sala.setdefault("retomada_hashes", [None, None])
+    sala.setdefault("desconectado_em", [None, None])
+    sala.setdefault("tarefas_retomada", [None, None])
+    return sala
+
+def _emitir_token_retomada(sala, indice):
+    """Token novo pro assento (rotaciona: o anterior morre na
+    hora). Servidor guarda so o SHA-256; o token cru vai so pro
+    dono do assento, na mensagem de entrada/retomada dele."""
+    _garantir_retomada(sala)
+    token = secrets.token_urlsafe(32)
+    sala["retomada_hashes"][indice] = hashlib.sha256(
+        token.encode()).hexdigest()
+    return token
+
+def _lances_snapshot(sala):
+    lances = []
+    for lance in sala["tabuleiro"].move_stack:
+        promocao = {chess.QUEEN: "dama", chess.ROOK: "torre",
+                    chess.BISHOP: "bispo",
+                    chess.KNIGHT: "cavalo"}.get(lance.promotion, "")
+        lances.append({
+            "de": [chess.square_file(lance.from_square),
+                   7 - chess.square_rank(lance.from_square)],
+            "para": [chess.square_file(lance.to_square),
+                     7 - chess.square_rank(lance.to_square)],
+            "promocao": promocao, "uci": lance.uci()})
+    return lances
+
+def _snapshot_retomada(codigo, sala, indice):
+    """Estado completo pra reconstruir a partida no cliente a
+    partir do servidor (autoridade): FEN, lances, turno, cores,
+    perfis/skins, modo e o token rotacionado do assento."""
+    tabuleiro = sala["tabuleiro"]
+    modo = ("ranqueada" if sala.get("ranqueada")
+            else "classico" if sala.get("classico") else "casual")
+    return {"tipo": "partida_retomada", "codigo": codigo,
+            "cor": "brancas" if indice == 0 else "pretas",
+            "pronta": bool(sala["iniciou"]),
+            "fen": tabuleiro.fen(), "lances": _lances_snapshot(sala),
+            "turno": "brancas" if tabuleiro.turn == chess.WHITE
+                     else "pretas",
+            "resultado": "", "modo": modo,
+            "partida_id": sala.get("partida_id", ""),
+            # O jogo nao tem relogio de partida: null honesto,
+            # nada de tempo inventado no snapshot.
+            "relogios": {"brancas": None, "pretas": None},
+            "janela_retomada_seg": JANELA_RETOMADA_SEG,
+            "oponente_conectado":
+                sala["jogadores"][1 - indice] is not None,
+            "token_retomada": _emitir_token_retomada(sala, indice),
+            **info_sala(sala, indice)}
+
+async def _finalizar_abandono_expirado(codigo, sala, saiu):
+    """Janela de retomada esgotada (ou sair_partida): ai sim valem
+    as regras antigas de abandono, iguais as de antes da
+    reconexao. Idempotente: partida ja encerrada nao refaz nada."""
+    if salas.get(codigo) is not sala or sala["encerrada"]:
+        return
+    _garantir_retomada(sala)
+    for i in (0, 1):
+        tarefa = sala["tarefas_retomada"][i]
+        if tarefa is not None:
+            try:
+                atual = asyncio.current_task()
+            except RuntimeError:
+                atual = None
+            if tarefa is not atual and not tarefa.done():
+                tarefa.cancel()
+            sala["tarefas_retomada"][i] = None
+    if not sala["iniciou"]:
+        # Sala de espera sem oponente: assento expirado/saida
+        # apaga a sala (ninguem ficou esperando nela).
+        if all(j is None for j in sala["jogadores"]):
+            salas.pop(codigo, None)
+        return
+    if sala.get("ranqueada") and not sala.get("ranqueada_creditada"):
+        _finalizar_abandono(sala, saiu)
+    else:
+        sala["encerrada"] = True
+    if not sala["recompensada"] \
+            and len(sala["tabuleiro"].move_stack) >= ABANDONO_MIN_LANCES:
+        sala["recompensada"] = True
+        for i, jogador in enumerate(sala["jogadores"]):
+            if jogador is not None and _pode_recompensar(sala, i):
+                asyncio.create_task(_recompensar(
+                    jogador, sala["uids"][i], sala["partida_id"],
+                    "online", "vitoria"))
+    if not sala.get("ranqueada") \
+            and len(sala["tabuleiro"].move_stack) >= ONLINE_MIN_LANCES:
+        res = ["derrota", "vitoria"] if saiu == 0 \
+            else ["vitoria", "derrota"]
+        _agendar_piedade(sala, res, "")
+    revanche = sala.get("revanche")
+    if revanche:
+        sala["revanche"] = None
+        tarefa = revanche.get("tarefa")
+        if tarefa:
+            tarefa.cancel()
+        for jogador in sala["jogadores"]:
+            if jogador is not None:
+                await enviar(jogador, {
+                    "tipo": "revanche_recusada",
+                    "motivo": "oponente_saiu",
+                    "mensagem": "O oponente saiu."})
+    for jogador in sala["jogadores"]:
+        if jogador is not None:
+            await enviar(jogador, {"tipo": "oponente_saiu"})
+    if all(j is None for j in sala["jogadores"]):
+        _cancelar_bot(sala)
+        salas.pop(codigo, None)
+
+async def _expirar_retomada(codigo, sala, indice):
+    try:
+        await asyncio.sleep(JANELA_RETOMADA_SEG)
+    except asyncio.CancelledError:
+        return
+    if salas.get(codigo) is not sala or sala["encerrada"]:
+        return
+    _garantir_retomada(sala)
+    if sala["jogadores"][indice] is not None:
+        return  # voltou dentro da janela
+    sala["tarefas_retomada"][indice] = None
+    await _finalizar_abandono_expirado(codigo, sala, indice)
+
+def _agendar_expiracao_retomada(codigo, sala, indice):
+    _garantir_retomada(sala)
+    antiga = sala["tarefas_retomada"][indice]
+    if antiga is not None and not antiga.done():
+        antiga.cancel()
+    sala["desconectado_em"][indice] = time.monotonic()
+    sala["tarefas_retomada"][indice] = asyncio.create_task(
+        _expirar_retomada(codigo, sala, indice))
 
 def novo_codigo():
     # Codigo nao previsivel: secrets, 8 caracteres.
@@ -359,7 +538,7 @@ async def tratar(ws):
             try:
                 dados = json.loads(msg)
             except (ValueError, TypeError):
-                await enviar(ws, {"tipo": "erro", "mensagem": "JSON invalido"})
+                await enviar(ws, {"tipo": "erro", "mensagem": "JSON inválido"})
                 continue
             if not isinstance(dados, dict):
                 continue
@@ -367,7 +546,7 @@ async def tratar(ws):
             if tipo in ("criar", "entrar") and codigo is not None \
                     and codigo in salas \
                     and not salas[codigo]["encerrada"]:
-                await enviar(ws, {"tipo": "erro", "mensagem": "Ja estas numa sala"})
+                await enviar(ws, {"tipo": "erro", "mensagem": "Já estás numa sala"})
             elif tipo in ("criar", "entrar") and any(
                     e["ws"] is ws
                     for e in fila_ranqueada + fila_classico):
@@ -412,6 +591,11 @@ async def tratar(ws):
                                   "cor": "brancas" if cor else "pretas",
                                   "pronta": False,
                                   "fen": salas[codigo]["tabuleiro"].fen(),
+                                  "token_retomada":
+                                      _emitir_token_retomada(
+                                          salas[codigo], indice),
+                                  "janela_retomada_seg":
+                                      JANELA_RETOMADA_SEG,
                                   **info_sala(salas[codigo], indice)})
             elif tipo == "entrar":
                 if dados.get("token"):
@@ -425,13 +609,14 @@ async def tratar(ws):
                     continue
                 alvo = str(dados.get("codigo", "")).strip().upper()[:8]
                 sala = salas.get(alvo)
-                # "iniciou" impede um terceiro de ocupar o lugar de quem
-                # desconectou no meio da partida. Quem entra ocupa o
-                # lugar livre (a cor oposta a do criador).
+                # Assento livre = NUNCA ocupado (perfil None): quem
+                # desconectou (esperando ou no meio da partida) tem
+                # o assento reservado pra retomada, e terceiro com o
+                # codigo nao toma o lugar dele.
                 livre = None
                 if sala and not sala["iniciou"]:
                     for i in (0, 1):
-                        if sala["jogadores"][i] is None:
+                        if sala["perfis"][i] is None:
                             livre = i
                 if sala and livre is not None:
                     _sair_sala_encerrada(ws, estado)
@@ -460,12 +645,171 @@ async def tratar(ws):
                                       "cor": "brancas" if cor else "pretas",
                                       "pronta": True,
                                       "fen": sala["tabuleiro"].fen(),
+                                      "token_retomada":
+                                          _emitir_token_retomada(
+                                              sala, livre),
+                                      "janela_retomada_seg":
+                                          JANELA_RETOMADA_SEG,
                                       **info_sala(sala, livre)})
-                    await enviar(sala["jogadores"][1 - livre],
-                                 {"tipo": "oponente_entrou",
-                                  **info_sala(sala, 1 - livre)})
+                    outro_ws = sala["jogadores"][1 - livre]
+                    if outro_ws is not None:
+                        await enviar(outro_ws,
+                                     {"tipo": "oponente_entrou",
+                                      "codigo": codigo,
+                                      "cor": "brancas"
+                                             if livre == 1 else "pretas",
+                                      "pronta": True,
+                                      "fen": sala["tabuleiro"].fen(),
+                                      "token_retomada":
+                                          _emitir_token_retomada(
+                                              sala, 1 - livre),
+                                      "janela_retomada_seg":
+                                          JANELA_RETOMADA_SEG,
+                                      **info_sala(sala, 1 - livre)})
                 else:
-                    await enviar(ws, {"tipo": "erro", "mensagem": "Sala nao encontrada ou cheia"})
+                    await enviar(ws, {"tipo": "erro", "mensagem": "Sala não encontrada ou cheia"})
+            elif tipo == "retomar":
+                # Reconexao: codigo + token do assento (+ token da
+                # conta, se houver). Token errado nao revela nada;
+                # assento conectado nao e tomado; janela vencida ou
+                # partida encerrada = retomada_erro honesto.
+                alvo = str(dados.get("codigo", "")).strip().upper()[:8]
+                sala = salas.get(alvo)
+                token_ret = str(dados.get("token_retomada", ""))[:128]
+                indice = None
+                if sala is not None and token_ret:
+                    _garantir_retomada(sala)
+                    hash_ret = hashlib.sha256(
+                        token_ret.encode()).hexdigest()
+                    for i in (0, 1):
+                        guardado = sala["retomada_hashes"][i]
+                        if guardado and hmac.compare_digest(
+                                guardado, hash_ret):
+                            indice = i
+                if sala is None or indice is None:
+                    await enviar(ws, {"tipo": "retomada_erro",
+                        "motivo": "recusada",
+                        "mensagem": "Não consegui retomar a partida. "
+                                    "Ela pode ter expirado ou "
+                                    "encerrado."})
+                elif sala["encerrada"]:
+                    await enviar(ws, {"tipo": "retomada_erro",
+                        "motivo": "encerrada",
+                        "mensagem": "Essa partida já encerrou."})
+                elif sala["jogadores"][indice] is not None:
+                    await enviar(ws, {"tipo": "retomada_erro",
+                        "motivo": "assento_ocupado",
+                        "mensagem": "Esse assento já está conectado."})
+                elif codigo is not None and codigo in salas \
+                        and not salas[codigo]["encerrada"]:
+                    await enviar(ws, {"tipo": "retomada_erro",
+                        "motivo": "ja_em_partida",
+                        "mensagem": "Já estás numa partida."})
+                else:
+                    _garantir_retomada(sala)
+                    caiu_em = sala["desconectado_em"][indice]
+                    expirada = caiu_em is not None and \
+                        time.monotonic() - caiu_em > JANELA_RETOMADA_SEG
+                    uid_ret = None
+                    if dados.get("token"):
+                        uid_ret = await asyncio.to_thread(
+                            validar_id_token, dados["token"])
+                    if expirada:
+                        await _finalizar_abandono_expirado(
+                            alvo, sala, indice)
+                        await enviar(ws, {"tipo": "retomada_erro",
+                            "motivo": "expirada",
+                            "mensagem": "A janela pra retomar a "
+                                        "partida expirou."})
+                    elif dados.get("token") and not uid_ret:
+                        await enviar(ws, {"tipo": "retomada_erro",
+                            "motivo": "sem_login",
+                            "mensagem": "Sessão inválida. Entra de "
+                                        "novo pra retomar."})
+                    elif sala["uids"][indice] and uid_ret \
+                            and uid_ret != sala["uids"][indice]:
+                        await enviar(ws, {"tipo": "retomada_erro",
+                            "motivo": "recusada",
+                            "mensagem": "Não consegui retomar a "
+                                        "partida."})
+                    else:
+                        ban = await asyncio.to_thread(
+                            verificar_banimento,
+                            sala["uids"][indice] or uid_ret) \
+                            if (sala["uids"][indice] or uid_ret) else None
+                        if ban:
+                            await enviar(ws, {
+                                "tipo": "retomada_erro",
+                                "motivo": "banido",
+                                "mensagem": mensagem_banimento(ban)})
+                        else:
+                            tarefa = sala["tarefas_retomada"][indice]
+                            if tarefa is not None and not tarefa.done():
+                                tarefa.cancel()
+                            sala["tarefas_retomada"][indice] = None
+                            sala["desconectado_em"][indice] = None
+                            _sair_sala_encerrada(ws, estado)
+                            sala["jogadores"][indice] = ws
+                            if uid_ret and not sala["uids"][indice]:
+                                sala["uids"][indice] = uid_ret
+                            uid = sala["uids"][indice] or uid
+                            codigo, cor = alvo, indice == 0
+                            _remover_presenca(ws, estado)
+                            estado["codigo"] = codigo
+                            estado["cor"] = cor
+                            estado["uid"] = uid
+                            await enviar(ws, _snapshot_retomada(
+                                alvo, sala, indice))
+                            outro_ws = sala["jogadores"][1 - indice]
+                            if outro_ws is not None:
+                                await enviar(outro_ws, {
+                                    "tipo": "oponente_reconectou"})
+            elif tipo == "sair_partida":
+                # Saida de proposito (voltar ao menu): abandono
+                # imediato pelas regras existentes, sem janela de
+                # retomada segurando o oponente.
+                sala = salas.get(codigo) if codigo else None
+                meu = None
+                if sala is not None:
+                    for i, jogador in enumerate(sala["jogadores"]):
+                        if jogador is ws:
+                            meu = i
+                if sala is not None and meu is not None:
+                    sala["jogadores"][meu] = None
+                    _garantir_retomada(sala)
+                    sala["retomada_hashes"][meu] = None
+                    if sala["encerrada"]:
+                        revanche = sala.get("revanche")
+                        if revanche:
+                            sala["revanche"] = None
+                            tarefa = revanche.get("tarefa")
+                            if tarefa:
+                                tarefa.cancel()
+                            for jogador in sala["jogadores"]:
+                                if jogador is not None:
+                                    await enviar(jogador, {
+                                        "tipo": "revanche_recusada",
+                                        "motivo": "oponente_saiu",
+                                        "mensagem": "O oponente saiu."})
+                        for jogador in sala["jogadores"]:
+                            if jogador is not None:
+                                await enviar(jogador,
+                                             {"tipo": "oponente_saiu"})
+                        if all(j is None for j in sala["jogadores"]):
+                            _cancelar_bot(sala)
+                            salas.pop(codigo, None)
+                    elif sala["iniciou"]:
+                        await _finalizar_abandono_expirado(
+                            codigo, sala, meu)
+                    else:
+                        sala["perfis"][meu] = None
+                        sala["uids"][meu] = None
+                        if all(j is None for j in sala["jogadores"]):
+                            salas.pop(codigo, None)
+                    codigo, cor = None, None
+                    estado["codigo"] = None
+                    estado["cor"] = None
+                await enviar(ws, {"tipo": "saiu_partida", "ok": True})
             elif tipo == "autenticar":
                 # Presenca: nome/genero opcionais registram uid ->
                 # conexoes online (push de amigos/correio). Banido:
@@ -491,7 +835,7 @@ async def tratar(ws):
                 elif not uid:
                     await enviar(ws, {"tipo": "autenticado", "ok": False,
                         "banido": False,
-                        "mensagem": "Sessao invalida. Entra de novo."})
+                        "mensagem": "Sessão inválida. Entra de novo."})
                 else:
                     if codigo in salas and cor is not None \
                             and not salas[codigo]["encerrada"]:
@@ -682,11 +1026,11 @@ async def tratar(ws):
                 if not NOME_RE.match(nome_bruto):
                     await enviar(ws, {"tipo": "classico_erro",
                         "motivo": "nome_invalido",
-                        "mensagem": "Nome de 3 a 8 letras, numeros, _ ou - pra entrar no classico."})
+                        "mensagem": "Nome de 3 a 8 letras, números, _ ou - pra entrar no clássico."})
                 elif dados.get("token") and not identidade:
                     await enviar(ws, {"tipo": "classico_erro",
                         "motivo": "sem_login",
-                        "mensagem": "Sessao invalida. Entra de novo ou joga como convidado sem token."})
+                        "mensagem": "Sessão inválida. Entra de novo ou joga como convidado sem token."})
                 elif ban:
                     await enviar(ws, {"tipo": "classico_erro",
                         "motivo": "banido",
@@ -705,7 +1049,7 @@ async def tratar(ws):
                 elif len(salas) >= MAX_SALAS:
                     await enviar(ws, {"tipo": "classico_erro",
                         "motivo": "servidor_cheio",
-                        "mensagem": "Servidor cheio, tenta de novo ja ja."})
+                        "mensagem": "Servidor cheio, tenta de novo já já."})
                 else:
                     _sair_sala_encerrada(ws, estado)
                     codigo, cor = None, None
@@ -742,7 +1086,7 @@ async def tratar(ws):
                 sala = salas[codigo]
                 if cor is None:
                     await enviar(ws, {"tipo": "erro",
-                                      "mensagem": "Nao estas nesta sala"})
+                                      "mensagem": "Não estás nesta sala"})
                 else:
                     erro = await _aplicar_lance(
                         codigo, sala, 0 if cor else 1,
@@ -771,55 +1115,49 @@ async def tratar(ws):
         codigo, cor, uid = estado["codigo"], estado["cor"], estado["uid"]
         if codigo in salas:
             sala = salas[codigo]
+            meu = None
             for i, jogador in enumerate(sala["jogadores"]):
                 if jogador is ws:
+                    meu = i
                     sala["jogadores"][i] = None
-            if sala.get("ranqueada") and sala["iniciou"] \
-                    and not sala["encerrada"] \
-                    and not sala.get("ranqueada_creditada"):
-                # Abandono na ranqueada = derrota de quem saiu (mesmo
-                # cedo: pontos vem das capturas, partida curta rende
-                # o piso e nao da pra farmar abandonando conta alt).
-                _finalizar_abandono(sala, 0 if cor else 1)
-            if sala["iniciou"] and not sala["encerrada"] \
-                    and not sala["recompensada"] \
-                    and len(sala["tabuleiro"].move_stack) >= ABANDONO_MIN_LANCES:
-                sala["recompensada"] = True
-                for i, jogador in enumerate(sala["jogadores"]):
-                    if jogador is not None and _pode_recompensar(sala, i):
-                        asyncio.create_task(_recompensar(
-                            jogador, sala["uids"][i], sala["partida_id"],
-                            "online", "vitoria"))
-            if sala["iniciou"] and not sala["encerrada"] \
-                    and not sala.get("ranqueada"):
-                # Abandono casual: piedade conta derrota/vitoria so
-                # com partida de verdade (>= ONLINE_MIN_LANCES);
-                # abandonar no lance 1 nao farma piedade nem reseta.
-                if len(sala["tabuleiro"].move_stack) >= ONLINE_MIN_LANCES:
-                    saiu = 0 if cor else 1
-                    res = ["derrota", "vitoria"] if saiu == 0 \
-                        else ["vitoria", "derrota"]
-                    _agendar_piedade(sala, res, "")
-            revanche = sala.get("revanche")
-            if revanche:
-                sala["revanche"] = None
-                tarefa = revanche.get("tarefa")
-                if tarefa:
-                    tarefa.cancel()
+            if meu is None:
+                pass  # ja saiu via sair_partida/retomada: nada a fazer
+            elif not sala["encerrada"]:
+                # Queda (nao saida de proposito): assento reservado
+                # pela janela de retomada, partida NAO encerra e
+                # abandono/recompensa/piedade so valem se a janela
+                # expirar sem reconexao (_expirar_retomada). Vale
+                # classico/personalizada/amigos/ranqueada e tambem
+                # sala de espera ainda sem oponente.
+                _agendar_expiracao_retomada(codigo, sala, meu)
+                outro = sala["jogadores"][1 - meu]
+                if outro is not None:
+                    await enviar(outro, {
+                        "tipo": "oponente_desconectou",
+                        "janela_seg": JANELA_RETOMADA_SEG,
+                        "mensagem": "O oponente desconectou. "
+                                    "Esperando ele reconectar..."})
+            else:
+                # Partida ja encerrada: revanche pendente morre e o
+                # outro e avisado, como antes.
+                revanche = sala.get("revanche")
+                if revanche:
+                    sala["revanche"] = None
+                    tarefa = revanche.get("tarefa")
+                    if tarefa:
+                        tarefa.cancel()
+                    for jogador in sala["jogadores"]:
+                        if jogador is not None:
+                            await enviar(jogador, {
+                                "tipo": "revanche_recusada",
+                                "motivo": "oponente_saiu",
+                                "mensagem": "O oponente saiu."})
                 for jogador in sala["jogadores"]:
                     if jogador is not None:
-                        await enviar(jogador, {
-                            "tipo": "revanche_recusada",
-                            "motivo": "oponente_saiu",
-                            "mensagem": "O oponente saiu."})
-            if sala["iniciou"]:
-                sala["encerrada"] = True  # sem reconexao: quem saiu, perdeu a sala
-            for jogador in sala["jogadores"]:
-                if jogador is not None:
-                    await enviar(jogador, {"tipo": "oponente_saiu"})
-            if all(j is None for j in sala["jogadores"]):
-                _cancelar_bot(sala)
-                del salas[codigo]
+                        await enviar(jogador, {"tipo": "oponente_saiu"})
+                if all(j is None for j in sala["jogadores"]):
+                    _cancelar_bot(sala)
+                    del salas[codigo]
 
 def _casa_valida(casa):
     # [col, lin] de inteiros 0-7 (bool e float de JSON nao servem).
@@ -836,8 +1174,8 @@ def _eh_promocao(tabuleiro, de, para):
     return peca is not None and peca.piece_type == chess.PAWN and para[1] in (0, 7)
 
 # ================= Economia: carteira, XP, recompensas =================
-# Valores modestos e documentados (ECONOMIA.md). Moeda gratis ♥ e a
-# unica ganha jogando; moeda paga ♠ nunca e concedida por partida
+# Valores modestos e documentados (ECONOMIA.md). Moeda grátis (GoldCoins) é a
+# unica ganha jogando; moeda paga (ChessCoins) nunca é concedida por partida
 # (so compra futura, desligada). Conversao em compras/giros futuros:
 # 1 paga = 10 gratis (helper no cliente, conta.gd).
 PROJETO_FIREBASE = os.environ.get("FIREBASE_PROJECT_ID", "chess-lands-66a8b")
@@ -2414,6 +2752,8 @@ async def _avisar_pareado(codigo, sala, lados, modo):
             "cor": "brancas" if i == 0 else "pretas",
             "pronta": True, "fen": sala["tabuleiro"].fen(),
             "partida_id": sala["partida_id"],
+            "token_retomada": _emitir_token_retomada(sala, i),
+            "janela_retomada_seg": JANELA_RETOMADA_SEG,
             **info_sala(sala, i)})
 
 async def _tentar_parear(fila, modo):
@@ -3014,14 +3354,14 @@ async def _aplicar_lance(codigo, sala, indice, de_bruto, para_bruto,
     if sala["encerrada"]:
         return "Partida encerrada"
     if not sala["iniciou"]:
-        return "Oponente ainda nao entrou"
+        return "O oponente ainda não entrou"
     if tabuleiro.turn != (chess.WHITE if indice == 0 else chess.BLACK):
-        return "Nao e teu turno"
+        return "Não é o teu turno"
     try:
         de = _casa_valida(de_bruto); para = _casa_valida(para_bruto)
         eh_promocao = _eh_promocao(tabuleiro, de, para)
         if eh_promocao and nome_promocao not in PROMOCOES:
-            return "Promocao invalida"
+            return "Promoção inválida"
         lance = chess.Move(
             para_casa(de[0], de[1]), para_casa(para[0], para[1]),
             promotion=PROMOCOES[nome_promocao] if eh_promocao else None)
@@ -3103,7 +3443,7 @@ async def _tratar_revanche(ws, estado, dados):
         # novo, pareamento novo.
         await enviar(ws, {"tipo": "revanche_recusada",
                           "motivo": "ranqueada",
-                          "mensagem": "Ranqueada nao tem revanche. Entra na fila de novo pra proxima."})
+                          "mensagem": "Ranqueada não tem revanche. Entra na fila de novo pra próxima."})
         return
     if not sala["encerrada"]:
         await enviar(ws, {"tipo": "revanche_recusada",
@@ -3226,6 +3566,8 @@ async def _aceitar_revanche(codigo_antigo, sala_antiga):
             "cor": "brancas" if i == 0 else "pretas",
             "pronta": True, "fen": sala["tabuleiro"].fen(),
             "partida_id": sala["partida_id"],
+            "token_retomada": _emitir_token_retomada(sala, i),
+            "janela_retomada_seg": JANELA_RETOMADA_SEG,
             **info_sala(sala, i)})
     if novo_bot:
         novo_bot["tarefa"] = asyncio.create_task(_loop_bot(codigo))
@@ -3372,7 +3714,7 @@ async def _recompensar(ws, uid, partida_id, origem, resultado, dificuldade="medi
 #  (carteira_publica(None) e None, nunca zeros). Acoes: estado_conta,
 #  eventos, evento_coletar, missoes, missao_coletar, heartbeat,
 #  gacha_info, gacha_girar, amigos, amigo_pedir, amigo_responder,
-#  amigo_remover, amigo_convidar, amigo_aceitar_convite,
+#  amigo_remover, amigo_cancelar_pedido, amigo_convidar, amigo_aceitar_convite,
 #  amigo_recusar_convite, amigo_cancelar_convite, correio,
 #  correio_coletar, correio_coletar_tudo, correio_excluir,
 #  correio_ler, preload. preload = pre-carga do lobby numa chamada
@@ -3431,37 +3773,37 @@ _dev_login_ip = {}  # ip -> [timestamps de tentativas de login dev]
 MENSAGENS_MOTIVO = {
     "banido": "Conta banida.",
     "sem_login": "Entra com a tua conta primeiro.",
-    "backend_nao_configurado": "Servico de contas nao configurado no servidor.",
-    "backend_indisponivel": "Servico de contas indisponivel, tenta de novo.",
+    "backend_nao_configurado": "Serviço de contas não configurado no servidor.",
+    "backend_indisponivel": "Serviço de contas indisponível, tenta de novo.",
     "conflito": "Conflito de escrita, tenta de novo.",
-    "acao_desconhecida": "Acao desconhecida.",
-    "dados_invalidos": "Dados invalidos.",
-    "nao_encontrado": "Nao encontrado.",
-    "ja_coletado": "Ja coletado.",
-    "ja_coletada": "Ja coletada.",
-    "nao_concluido": "Ainda nao concluido.",
+    "acao_desconhecida": "Ação desconhecida.",
+    "dados_invalidos": "Dados inválidos.",
+    "nao_encontrado": "Não encontrado.",
+    "ja_coletado": "Já coletado.",
+    "ja_coletada": "Já coletada.",
+    "nao_concluido": "Ainda não concluído.",
     "saldo_insuficiente": "Saldo insuficiente.",
-    "moeda_invalida": "Moeda invalida.",
-    "ja_amigos": "Voces ja sao amigos.",
-    "ja_pedido": "Pedido ja enviado.",
-    "auto_pedido": "Nao da pra adicionar voce mesmo.",
-    "pedido_inexistente": "Pedido nao existe mais.",
+    "moeda_invalida": "Moeda inválida.",
+    "ja_amigos": "Vocês já são amigos.",
+    "ja_pedido": "Pedido já enviado.",
+    "auto_pedido": "Não dá pra adicionar você mesmo.",
+    "pedido_inexistente": "Pedido não existe mais.",
     "alvo_offline": "Amigo offline agora.",
     "offline": "Amigo offline agora.",
-    "em_partida": "Ja esta em partida agora.",
-    "alvo_indisponivel": "Amigo indisponivel agora.",
-    "convite_pendente": "Ja existe convite pendente entre voces.",
+    "em_partida": "Já está em partida agora.",
+    "alvo_indisponivel": "Amigo indisponível agora.",
+    "convite_pendente": "Já existe convite pendente entre vocês.",
     "convite_expirado": "Convite expirado.",
-    "convite_inexistente": "Convite nao existe mais.",
-    "nao_e_amigo": "So da pra convidar quem e teu amigo.",
+    "convite_inexistente": "Convite não existe mais.",
+    "nao_e_amigo": "Só dá pra convidar quem é teu amigo.",
     "expirado": "Item expirado.",
     "painel_desativado": "Painel dev desativado (sem CHESSLANDS_DEV_CHAVE).",
-    "chave_invalida": "Chave invalida.",
-    "sessao_invalida": "Sessao dev invalida ou expirada, entra de novo.",
+    "chave_invalida": "Chave inválida.",
+    "sessao_invalida": "Sessão dev inválida ou expirada, entra de novo.",
     "rate_limit": "Muitas tentativas, espera um minuto.",
-    "confirmacao_necessaria": "Confirmacao necessaria.",
-    "skin_padrao": "Skin padrao nao pode ser removida.",
-    "skin_inexistente": "Skin nao esta no cofre.",
+    "confirmacao_necessaria": "Confirmação necessária.",
+    "skin_padrao": "Skin padrão não pode ser removida.",
+    "skin_inexistente": "Skin não está no cofre.",
 }
 
 def _sis(ok, motivo="", mensagem="", dados=None, carteira=None,
@@ -3933,12 +4275,42 @@ EVENTOS = [
 ]
 _EVENTOS_POR_ID = {e["id"]: e for e in EVENTOS}
 
+def _premios_estruturados(recompensa):
+    """Premios no formato que a UI consome (slots): lista de
+    {tipo, quantidade, nome, raridade, skin_id, peca} com nomes
+    reais. Sem isso a tela caia em generico/"Sem premio"."""
+    recompensa = recompensa or {}
+    premios = []
+    if int(recompensa.get("gratis") or 0) > 0:
+        premios.append({"tipo": "gratis", "nome": "GoldCoins",
+                        "raridade": "dourado",
+                        "quantidade": int(recompensa["gratis"])})
+    if int(recompensa.get("paga") or 0) > 0:
+        premios.append({"tipo": "paga", "nome": "ChessCoins",
+                        "raridade": "roxo",
+                        "quantidade": int(recompensa["paga"])})
+    if int(recompensa.get("xp") or 0) > 0:
+        premios.append({"tipo": "xp", "nome": "XP",
+                        "raridade": "azul",
+                        "quantidade": int(recompensa["xp"])})
+    for skin_id in recompensa.get("skins") or []:
+        info = _skin_info(skin_id) or {}
+        premios.append({"tipo": "skin", "skin_id": skin_id,
+                        "nome": info.get("nome", skin_id),
+                        "peca": info.get("peca", "rei"),
+                        "raridade": info.get("raridade", "normal"),
+                        "quantidade": 1})
+    return premios
+
 def _dados_eventos(progresso):
-    """Catalogo completo (categorias todas; cliente decide esconder
-    categoria sem evento ativo). progresso None = catalogo publico
-    sem progresso (sem login/backend)."""
+    """Catalogo com nome/titulo, descricao e premios reais de cada
+    evento ativo, e SO categorias que tem evento ativo (categoria
+    vazia some da lista ate ganhar conteudo — nada de aba vazia).
+    progresso None = catalogo publico sem progresso."""
     eventos = []
     for evento in EVENTOS:
+        if not evento["ativo"]:
+            continue
         if progresso is None:
             prog, coletado = None, False
         else:
@@ -3946,15 +4318,25 @@ def _dados_eventos(progresso):
                 f"evento_{evento['id']}_progresso") or 0)
             coletado = bool(progresso.get(
                 f"evento_{evento['id']}_coletado"))
+        recompensa = evento["recompensa"]
         eventos.append({
             "id": evento["id"], "categoria": evento["categoria"],
-            "nome": evento["nome"], "descricao": evento["descricao"],
+            "nome": evento["nome"], "titulo": evento["nome"],
+            "descricao": evento["descricao"],
             "meta": evento["meta"], "ativo": evento["ativo"],
             "progresso": prog, "coletado": coletado,
             "coletavel": bool(progresso is not None and not coletado
                               and prog >= evento["meta"]),
-            "recompensa": evento["recompensa"]})
-    return {"categorias": CATEGORIAS_EVENTOS, "eventos": eventos}
+            "recompensa": recompensa,
+            "premios": _premios_estruturados(recompensa),
+            "gratis": int(recompensa.get("gratis") or 0),
+            "paga": int(recompensa.get("paga") or 0),
+            "xp": int(recompensa.get("xp") or 0),
+            "skins": list(recompensa.get("skins") or [])})
+    com_conteudo = {e["categoria"] for e in eventos}
+    categorias = [dict(c) for c in CATEGORIAS_EVENTOS
+                  if c["id"] in com_conteudo]
+    return {"categorias": categorias, "eventos": eventos}
 
 def _incrementar_eventos(uid, partida_id, evento_ids):
     """+1 em cada evento, idempotente por (uid, partida, evento):
@@ -4017,7 +4399,7 @@ def registrar_afogamento_online(uid, partida_id):
 def _coletar_evento(sa, uid, evento_id):
     evento = _EVENTOS_POR_ID.get(str(evento_id or ""))
     if not evento:
-        return _sis(False, "nao_encontrado", "Evento nao encontrado.")
+        return _sis(False, "nao_encontrado", "Evento não encontrado.")
     agora = time.time()
     recompensa = evento["recompensa"]
     tx_id = _id_deterministico(uid, "evento_coleta", evento["id"])
@@ -4079,9 +4461,15 @@ def _coletar_evento(sa, uid, evento_id):
 
 # --- Missoes: tempo diario (BRT) e recompensa por level ---
 MISSOES_TEMPO = [
-    {"id": "tempo_3", "meta_seg": 180, "recompensa_xp": 50},
-    {"id": "tempo_6", "meta_seg": 360, "recompensa_xp": 100},
-    {"id": "tempo_10", "meta_seg": 600, "recompensa_xp": 200},
+    {"id": "tempo_3", "meta_seg": 180, "recompensa_xp": 50,
+     "nome": "Aquecimento diário",
+     "descricao": "Jogue 3 minutos hoje."},
+    {"id": "tempo_6", "meta_seg": 360, "recompensa_xp": 100,
+     "nome": "Ritmo de partida",
+     "descricao": "Jogue 6 minutos hoje."},
+    {"id": "tempo_10", "meta_seg": 600, "recompensa_xp": 200,
+     "nome": "Maratona do reino",
+     "descricao": "Jogue 10 minutos hoje."},
 ]
 HEARTBEAT_TETO_SEG = 90  # maximo acumulado por heartbeat
 
@@ -4105,9 +4493,16 @@ def _dados_missoes(progresso, carteira, agora):
     for missao in MISSOES_TEMPO:
         coletada = progresso.get(
             f"missao_{missao['id']}_coletada_dia") == dia
+        recompensa = {"gratis": 0, "paga": 0,
+                      "xp": missao["recompensa_xp"], "skins": []}
         tempo.append({
             "id": missao["id"], "meta_seg": missao["meta_seg"],
+            "nome": missao["nome"], "titulo": missao["nome"],
+            "descricao": missao["descricao"],
             "recompensa_xp": missao["recompensa_xp"],
+            "recompensa": recompensa,
+            "premios": _premios_estruturados(recompensa),
+            "xp": missao["recompensa_xp"],
             "progresso_seg": min(tempo_hoje, missao["meta_seg"]),
             "coletada": coletada,
             "coletavel": not coletada
@@ -4123,9 +4518,18 @@ def _dados_missoes(progresso, carteira, agora):
     for n in sorted(janela):
         gratis, paga = _recompensa_nivel(n)
         coletada = bool(progresso.get(f"nivel_{n}_coletado"))
-        niveis.append({"nivel": n, "gratis": gratis, "paga": paga,
-                       "coletada": coletada,
-                       "coletavel": not coletada and nivel >= n})
+        recompensa = {"gratis": gratis, "paga": paga,
+                      "xp": 0, "skins": []}
+        niveis.append({
+            "id": f"nivel_{n}", "nivel": n,
+            "nome": f"Recompensa do nível {n}",
+            "titulo": f"Recompensa do nível {n}",
+            "descricao": f"Alcance o nível {n} pra coletar.",
+            "gratis": gratis, "paga": paga, "xp": 0, "skins": [],
+            "recompensa": recompensa,
+            "premios": _premios_estruturados(recompensa),
+            "coletada": coletada,
+            "coletavel": not coletada and nivel >= n})
     return {"nivel": nivel, "xp": xp, "tempo_hoje_seg": tempo_hoje,
             "dia": dia, "tempo": tempo, "niveis": niveis}
 
@@ -4184,7 +4588,7 @@ def _coletar_missao(sa, uid, missao_id):
         if not 1 <= nivel_alvo <= NIVEL_MAXIMO:
             nivel_alvo = None
     if not missao_tempo and nivel_alvo is None:
-        return _sis(False, "nao_encontrado", "Missao nao encontrada.")
+        return _sis(False, "nao_encontrado", "Missão não encontrada.")
     tx_id = _id_deterministico(
         uid, "missao", missao_id, dia) if missao_tempo else \
         _id_deterministico(uid, "missao", missao_id)
@@ -4534,7 +4938,7 @@ def _amigo_pedir(sa, uid, meu_perfil, nome_alvo):
     alvo = _resolver_nick(sa, nome_alvo)
     if not alvo:
         return _sis(False, "nao_encontrado",
-                    "Jogador nao encontrado com esse nome.")
+                    "Jogador não encontrado com esse nome.")
     outro_uid, outro_nome, outro_genero = alvo
     if outro_uid == uid:
         return _sis(False, "auto_pedido")
@@ -4579,7 +4983,7 @@ def _amigo_responder(sa, uid, meu_perfil, nome_alvo, aceitar):
     alvo = _resolver_nick(sa, nome_alvo)
     if not alvo:
         return _sis(False, "nao_encontrado",
-                    "Jogador nao encontrado com esse nome.")
+                    "Jogador não encontrado com esse nome.")
     outro_uid, outro_nome, outro_genero = alvo
     agora = time.time()
     def funcao(ler, listar, ler_bruto):
@@ -4601,16 +5005,34 @@ def _amigo_responder(sa, uid, meu_perfil, nome_alvo, aceitar):
     return _executar_transacao(sa, funcao, prefetch=[
         f"pedidos/{uid}/itens/{outro_uid}"])
 
+def _amigo_cancelar_pedido(sa, uid, nome_alvo):
+    """Cancela pedido ENVIADO por mim (apaga os dois lados)."""
+    alvo = _resolver_nick(sa, nome_alvo)
+    if not alvo:
+        return _sis(False, "nao_encontrado",
+                    "Jogador não encontrado com esse nome.")
+    outro_uid, outro_nome, _genero = alvo
+    def funcao(ler, listar, ler_bruto):
+        pedido = ler(f"pedidos/{uid}/itens/{outro_uid}")
+        if pedido is None or pedido.get("direcao") != "enviada":
+            raise _AbortarTx(_sis(False, "pedido_inexistente"))
+        writes = [_write_delete(f"pedidos/{uid}/itens/{outro_uid}"),
+                  _write_delete(f"pedidos/{outro_uid}/itens/{uid}")]
+        return _sis(True, dados={"nome": outro_nome,
+                                 "cancelado": True}), writes
+    return _executar_transacao(sa, funcao, prefetch=[
+        f"pedidos/{uid}/itens/{outro_uid}"])
+
 def _amigo_remover(sa, uid, nome_alvo):
     alvo = _resolver_nick(sa, nome_alvo)
     if not alvo:
         return _sis(False, "nao_encontrado",
-                    "Jogador nao encontrado com esse nome.")
+                    "Jogador não encontrado com esse nome.")
     outro_uid, outro_nome, _genero = alvo
     def funcao(ler, listar, ler_bruto):
         if ler(f"amizades/{uid}/amigos/{outro_uid}") is None:
             raise _AbortarTx(_sis(False, "nao_e_amigo",
-                                  "Voces nao sao amigos."))
+                                  "Vocês não são amigos."))
         writes = [
             _write_delete(f"amizades/{uid}/amigos/{outro_uid}"),
             _write_delete(f"amizades/{outro_uid}/amigos/{uid}"),
@@ -5031,7 +5453,8 @@ def _executar_sistema_sync(uid, reserva, acao, dados):
                                 str(dados.get("giro_id", "")))
         if acao == "amigos":
             return _sis(True, dados=_dados_amigos(sa, uid))
-        if acao in ("amigo_pedir", "amigo_responder", "amigo_remover"):
+        if acao in ("amigo_pedir", "amigo_responder", "amigo_remover",
+                    "amigo_cancelar_pedido"):
             perfil = _perfil_registrado(sa, uid, reserva)
             if acao == "amigo_pedir":
                 return _amigo_pedir(sa, uid, perfil, dados.get("nome"))
@@ -5039,6 +5462,9 @@ def _executar_sistema_sync(uid, reserva, acao, dados):
                 return _amigo_responder(
                     sa, uid, perfil, dados.get("nome"),
                     dados.get("aceitar") is True)
+            if acao == "amigo_cancelar_pedido":
+                return _amigo_cancelar_pedido(
+                    sa, uid, dados.get("nome"))
             return _amigo_remover(sa, uid, dados.get("nome"))
         if acao == "correio":
             itens, nao_lidos = _listar_correio(sa, uid)
@@ -5231,11 +5657,11 @@ async def _executar_convite(ws, estado, uid, acao, dados):
             return _sis(False, "backend_indisponivel")
         if prep is None:
             return _sis(False, "nao_encontrado",
-                        "Jogador nao encontrado com esse nome.")
+                        "Jogador não encontrado com esse nome.")
         outro_uid, outro_nome, outro_genero, eh_amigo, perfil = prep
         if outro_uid == uid:
             return _sis(False, "auto_pedido",
-                        "Nao da pra convidar voce mesmo.")
+                        "Não dá pra convidar você mesmo.")
         if not eh_amigo:
             return _sis(False, "nao_e_amigo")
         codigo_atual = estado.get("codigo")
@@ -5247,13 +5673,13 @@ async def _executar_convite(ws, estado, uid, acao, dados):
                         "Sai da partida atual primeiro.")
         if _uid_em_partida(outro_uid):
             return _sis(False, "em_partida",
-                        "Teu amigo ja esta em partida agora.")
+                        "Teu amigo já está em partida agora.")
         if not _uid_online(outro_uid):
             return _sis(False, "offline",
-                        "Teu amigo esta offline agora.")
+                        "Teu amigo está offline agora.")
         if _ws_presenca_livre(outro_uid) is None:
             return _sis(False, "alvo_indisponivel",
-                        "Teu amigo esta indisponivel agora.")
+                        "Teu amigo está indisponível agora.")
         existente_id, existente = _convite_do_par(uid, outro_uid)
         if existente is not None:
             if existente["expira_em"] > agora:
@@ -5307,7 +5733,7 @@ async def _executar_convite(ws, estado, uid, acao, dados):
     if _uid_em_partida(uid) or _uid_em_partida(convite["de_uid"]):
         del convites[convite_id]
         return _sis(False, "em_partida",
-                    "Um de voces ja esta em partida agora.",
+                    "Um de vocês já está em partida agora.",
                     pushes=[("uid", convite["de_uid"], {
                         "tipo": "amigo_convite_recusado",
                         "para_nome": convite["para_nome"],
@@ -5327,7 +5753,7 @@ async def _executar_convite(ws, estado, uid, acao, dados):
     if ws_de is None or ws_para is None or ws_de is ws_para:
         del convites[convite_id]
         return _sis(False, "alvo_indisponivel",
-                    "O amigo nao esta mais disponivel.")
+                    "O amigo não está mais disponível.")
     del convites[convite_id]
     _remover_uid_das_filas(uid)
     _remover_uid_das_filas(convite["de_uid"])
@@ -5378,6 +5804,9 @@ async def _executar_convite(ws, estado, uid, acao, dados):
         pushes.append(("ws", lado["ws"], {
             "tipo": "amigo_partida", "codigo": codigo, "cor": cor,
             "pronta": True, "fen": sala["tabuleiro"].fen(),
+            "partida_id": sala["partida_id"],
+            "token_retomada": _emitir_token_retomada(sala, i),
+            "janela_retomada_seg": JANELA_RETOMADA_SEG,
             **info_sala(sala, i)}))
     return _sis(True, dados={"convite_id": convite_id,
                              "codigo": codigo, "cor": minha_cor},
@@ -5503,7 +5932,7 @@ def _dev_buscar(sa, dados):
     alvo = _resolver_nick(sa, dados.get("nome"))
     if not alvo:
         return _dev_resposta(False, "nao_encontrado",
-                             "Jogador nao encontrado com esse nome.")
+                             "Jogador não encontrado com esse nome.")
     uid, nome, genero = alvo
     return _dev_resposta(True, dados={
         "jogador": _ficha_jogador(sa, uid, nome, genero)})
@@ -5513,7 +5942,7 @@ def _dev_alvo(sa, dados):
     if not alvo:
         raise _AbortarTx(_dev_resposta(
             False, "nao_encontrado",
-            "Jogador nao encontrado com esse nome."))
+            "Jogador não encontrado com esse nome."))
     return alvo
 
 def _dev_ajustar_moedas(sa, dados):
@@ -5731,7 +6160,7 @@ def _dev_deletar(sa, dados):
     alvo = _resolver_nick(sa, dados.get("nome"))
     if not alvo:
         return _dev_resposta(False, "nao_encontrado",
-                             "Jogador nao encontrado com esse nome.")
+                             "Jogador não encontrado com esse nome.")
     uid, nome, _genero = alvo
     agora = time.time()
     caminhos = [f"nomes/{nome.lower()}", f"perfis/{uid}",
@@ -5910,8 +6339,8 @@ label{font-size:13px;color:#cbb8e6}
 
   <div class="card">
     <h2>Ajustar moedas (valores absolutos)</h2>
-    <label>♥ grátis <input id="aj-gratis" type="number" min="0"></label>
-    <label>♠ paga <input id="aj-paga" type="number" min="0"></label>
+    <label>GoldCoins grátis <input id="aj-gratis" type="number" min="0"></label>
+    <label>ChessCoins paga <input id="aj-paga" type="number" min="0"></label>
     <label>XP <input id="aj-xp" type="number" min="0"></label>
     <button id="btn-ajustar">Aplicar no jogador buscado</button>
   </div>
@@ -5943,8 +6372,8 @@ label{font-size:13px;color:#cbb8e6}
     <input id="cor-destino" placeholder="Nick ou 'todos'">
     <input id="cor-titulo" placeholder="Título" style="width:60%">
     <textarea id="cor-texto" placeholder="Texto"></textarea>
-    <label>♥ <input id="cor-gratis" type="number" min="0" value="0"></label>
-    <label>♠ <input id="cor-paga" type="number" min="0" value="0"></label>
+    <label>GoldCoins <input id="cor-gratis" type="number" min="0" value="0"></label>
+    <label>ChessCoins <input id="cor-paga" type="number" min="0" value="0"></label>
     <label>XP <input id="cor-xp" type="number" min="0" value="0"></label>
     <div id="cor-skins"></div>
     <button id="btn-correio">Enviar correio</button>
