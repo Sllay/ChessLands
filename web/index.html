@@ -112,7 +112,7 @@ body {
 
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":3549708,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":4686828,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
@@ -321,6 +321,72 @@ var metodos={
       return {estado:'ok',uid:user.uid,provedor:provedor,
         perfil:{nome:nome,genero:genero}};
     });
+  },
+  // Economia: leitura da propria carteira/inventario (regras so
+  // deixam o dono ler; saldo/XP/skin quem escreve e o servidor).
+  carteira:function(){
+    var user=auth.currentUser;
+    if(!user)return Promise.reject({code:'sem_login'});
+    var refCarteira=db.collection('carteiras').doc(user.uid);
+    var refSkins=db.collection('inventarios').doc(user.uid).collection('skins');
+    return Promise.all([refCarteira.get(),refSkins.get()]).then(function(rs){
+      var c=rs[0].exists?rs[0].data():{};
+      var inventario=[];
+      rs[1].forEach(function(doc){var d=doc.data();
+        inventario.push({id:d.skin_id||doc.id,peca:d.peca||'',
+          raridade:d.raridade||'comum',pack:d.pack||'',
+          equipada:!!d.equipada});});
+      // Toda conta comeca com o pack padrao no inventario e
+      // equipado: cria os que faltam (regras so aceitam esses 6,
+      // campos exatos). Equipada=true so se nenhuma outra skin da
+      // peca ja estiver equipada (conta antiga migrando).
+      var pecas=['rei','dama','torre','bispo','cavalo','peao'];
+      var lote=db.batch();var faltam=false;
+      pecas.forEach(function(peca){
+        var id='padrao_'+peca;
+        if(inventario.some(function(i){return i.id===id;}))return;
+        var outraEquipada=inventario.some(function(i){
+          return i.peca===peca&&i.equipada;});
+        var item={id:id,peca:peca,raridade:'comum',pack:'padrao',
+          equipada:!outraEquipada};
+        inventario.push(item);faltam=true;
+        lote.set(refSkins.doc(id),{skin_id:id,raridade:'comum',
+          peca:peca,pack:'padrao',equipada:item.equipada,
+          obtida_em:firebase.firestore.FieldValue.serverTimestamp()});
+      });
+      var pronto=faltam?lote.commit():Promise.resolve();
+      return pronto.then(function(){
+        return {estado:'ok',existe:rs[0].exists,
+          gratis:c.gratis||0,paga:c.paga||0,xp:c.xp||0,
+          inventario:inventario};
+      });
+    });
+  },
+  // Equipar: vira equipada=true na skin alvo (inclusive padrao_*,
+  // que mora no inventario) e false nas outras da mesma peca.
+  // As regras so aceitam virar esse campo em skin ja possuida.
+  equipar:function(skinId,desequipar){
+    var user=auth.currentUser;
+    if(!user)return Promise.reject({code:'sem_login'});
+    var base=db.collection('inventarios').doc(user.uid).collection('skins');
+    return db.runTransaction(function(tx){
+      var refs=(desequipar||[]).map(function(id){return base.doc(id);});
+      if(skinId)refs.push(base.doc(skinId));
+      return Promise.all(refs.map(function(r){return tx.get(r);}))
+        .then(function(docs){
+          docs.forEach(function(doc,i){
+            if(!doc.exists)throw {code:'skin_nao_possui'};
+            tx.update(refs[i],{equipada:refs[i].id===skinId});
+          });
+        });
+    }).then(function(){return {estado:'ok'};});
+  },
+  // ID token pro servidor validar e creditar recompensa.
+  token:function(){
+    var user=auth.currentUser;
+    if(!user)return Promise.reject({code:'sem_login'});
+    return user.getIdToken().then(function(t){
+      return {estado:'ok',token:t};});
   }
 };
 window.__clConta={resultado:null,
