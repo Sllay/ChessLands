@@ -96,14 +96,12 @@ body {
 <meta name="theme-color" content="#2a1a4a"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="apple-mobile-web-app-title" content="ChessLands"><link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="apple-touch-icon.png">
 	<style>
 #status { background: radial-gradient(ellipse at 50% 35%, #2a1a4a 0%, #180e2c 70%) !important; }
-/* Splash = rainha recortada com fundo TRANSPARENTE
-   (assets/splash_rainha_transparente.png), nunca a logo da
-   Godot nem o icone quadrado opaco: sem moldura/sombra, teto
-   de 38vh/44vw pra nao tapar titulo nem barra de % (pedido
-   do Badking 2026-12-18: icone cobria fundo e titulo). */
-#status-splash { max-height: 38vh !important; max-width: 44vw !important;
-	width: auto !important; height: auto !important; object-fit: contain;
-	border: none !important; border-radius: 0 !important;
+/* Splash = PNG 100% TRANSPARENTE invisivel
+   (assets/splash_transparente.png): nenhuma personagem, nenhuma
+   pintura. Fora do layout pra nao esconder titulo nem barra
+   (pedido do Badking 2026-12-18: so a tela de load). */
+#status-splash { display: none !important; width: 0 !important;
+	height: 0 !important; border: none !important;
 	box-shadow: none !important; background: transparent !important; }
 #cl-loading-aviso { color: #cdbcf2; font-family: Georgia, 'Times New Roman', serif;
 	font-size: clamp(13px, 3.2vw, 17px); text-align: center; line-height: 1.45;
@@ -153,7 +151,7 @@ if ('serviceWorker' in navigator) {
 
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":9613148,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":9467500,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
