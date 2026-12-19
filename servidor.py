@@ -89,7 +89,8 @@
 # bot do servidor que joga como jogador comum no protocolo (nick/
 # nivel/patente/skins no perfil do oponente, nenhuma flag visivel;
 # a flag fica so na sala, interna). Ranqueada contra bot tem
-# anti-farm (teto de pontos e de partidas creditadas/dia) e
+# anti-farm (teto diario de partidas creditadas; teto de
+# pontos por partida = 30% do requisito da patente atual) e
 # piedade apos sequencia de derrotas/afogamentos — detalhes na
 # secao "Filas, bot disfarcado, piedade e revanche".
 # Revanche: em sala casual encerrada, {"tipo":"revanche_pedir"} ->
@@ -121,6 +122,12 @@
 # abaixo. Resumo: presenca via autenticar com nome/genero, acoes via
 # {"tipo":"sistema",...}, push pra conexao de presenca, painel em
 # GET /dev com API dev por WebSocket (chave CHESSLANDS_DEV_CHAVE).
+# Pintura server-authoritative: sistema pintura_salvar grava
+# pinturas/{uid}; estado_conta/preload e perfil publico (oponente/
+# amigos) devolvem pintura{presets[3 hex],camadas}. Multiplayer:
+# sala iniciada entra em escolha de cor (cor_estado/cor_escolher/
+# cor_pedir/cor_pedido/cor_pedido_responder/cor_confirmar/
+# cor_presets) e lance so libera apos cor_final (ver secao Cores).
 import asyncio, base64, contextlib, copy, gzip, hashlib, hmac, http.client, json, mimetypes, os, random, re, secrets, signal
 import threading, time, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -390,7 +397,15 @@ def _snapshot_retomada(codigo, sala, indice):
     tabuleiro = sala["tabuleiro"]
     modo = ("ranqueada" if sala.get("ranqueada")
             else "classico" if sala.get("classico") else "casual")
+    cor_payload = _cor_payload_para(sala, indice) \
+        if sala.get("iniciou") else None
     return {"tipo": "partida_retomada", "codigo": codigo,
+            "cor_estado": cor_payload
+                if cor_payload and cor_payload["tipo"] == "cor_estado"
+                else None,
+            "cor_final": cor_payload
+                if cor_payload and cor_payload["tipo"] == "cor_final"
+                else None,
             "cor": "brancas" if indice == 0 else "pretas",
             "pronta": bool(sala["iniciou"]),
             "fen": tabuleiro.fen(), "lances": _lances_snapshot(sala),
@@ -428,6 +443,19 @@ async def _finalizar_abandono_expirado(codigo, sala, saiu):
         # Sala de espera sem oponente: assento expirado/saida
         # apaga a sala (ninguem ficou esperando nela).
         if all(j is None for j in sala["jogadores"]):
+            _cancelar_cores(sala)
+            salas.pop(codigo, None)
+        return
+    if not _cores_finalizadas(sala):
+        # Saiu ainda na escolha de cor: partida nunca liberou,
+        # entao nao credita patente/moeda nem conta piedade.
+        sala["encerrada"] = True
+        _cancelar_cores(sala)
+        for jogador in sala["jogadores"]:
+            if jogador is not None:
+                await enviar(jogador, {"tipo": "oponente_saiu"})
+        if all(j is None for j in sala["jogadores"]):
+            _cancelar_bot(sala)
             salas.pop(codigo, None)
         return
     if sala.get("ranqueada") and not sala.get("ranqueada_creditada"):
@@ -464,6 +492,7 @@ async def _finalizar_abandono_expirado(codigo, sala, saiu):
             await enviar(jogador, {"tipo": "oponente_saiu"})
     if all(j is None for j in sala["jogadores"]):
         _cancelar_bot(sala)
+        _cancelar_cores(sala)
         salas.pop(codigo, None)
 
 async def _expirar_retomada(codigo, sala, indice):
@@ -557,13 +586,23 @@ async def tratar(ws):
                     await enviar(ws, {"tipo": "erro", "mensagem": "Servidor cheio"})
                     continue
                 if dados.get("token"):
-                    uid = await asyncio.to_thread(
-                        validar_id_token, dados["token"]) or uid
+                    identidade = await asyncio.to_thread(
+                        validar_identidade, dados["token"])
+                    uid = _registrar_identidade(
+                        estado, identidade) or uid
                 ban = await asyncio.to_thread(verificar_banimento, uid) \
                     if uid else None
                 if ban:
                     await enviar(ws, {"tipo": "erro", "motivo": "banido",
                                       "mensagem": mensagem_banimento(ban)})
+                    continue
+                cor_presets, cor_erro = \
+                    await _validar_cor_presets_entrada(
+                        dados, uid, estado.get("provedor", ""))
+                if cor_erro:
+                    await enviar(ws, {"tipo": "cor_erro",
+                        "motivo": cor_erro,
+                        "mensagem": _mensagem_cor(cor_erro)})
                     continue
                 _sair_sala_encerrada(ws, estado)
                 codigo = novo_codigo()
@@ -575,8 +614,13 @@ async def tratar(ws):
                 jogadores = [None, None]; jogadores[indice] = ws
                 perfis = [None, None]; perfis[indice] = perfil_de(dados)
                 uids = [None, None]; uids[indice] = uid
-                salas[codigo] = {"jogadores": jogadores, "perfis": perfis,
+                pendentes = [None, None]
+                pendentes[indice] = cor_presets
+                salas[codigo] = {"codigo": codigo,
+                                 "jogadores": jogadores, "perfis": perfis,
                                  "uids": uids, "ranqueada": False,
+                                 "cores": None,
+                                 "cor_presets_pendentes": pendentes,
                                  "classico": False, "bot": None,
                                  "revanche": None,
                                  "provedores": [estado.get("provedor", "")
@@ -599,8 +643,10 @@ async def tratar(ws):
                                   **info_sala(salas[codigo], indice)})
             elif tipo == "entrar":
                 if dados.get("token"):
-                    uid = await asyncio.to_thread(
-                        validar_id_token, dados["token"]) or uid
+                    identidade = await asyncio.to_thread(
+                        validar_identidade, dados["token"])
+                    uid = _registrar_identidade(
+                        estado, identidade) or uid
                 ban = await asyncio.to_thread(verificar_banimento, uid) \
                     if uid else None
                 if ban:
@@ -618,7 +664,14 @@ async def tratar(ws):
                     for i in (0, 1):
                         if sala["perfis"][i] is None:
                             livre = i
-                if sala and livre is not None:
+                cor_presets, cor_erro = \
+                    await _validar_cor_presets_entrada(
+                        dados, uid, estado.get("provedor", ""))
+                if cor_erro:
+                    await enviar(ws, {"tipo": "cor_erro",
+                        "motivo": cor_erro,
+                        "mensagem": _mensagem_cor(cor_erro)})
+                elif sala and livre is not None:
                     _sair_sala_encerrada(ws, estado)
                     codigo = alvo
                     sala["jogadores"][livre] = ws
@@ -640,6 +693,13 @@ async def tratar(ws):
                             _perfil_publico_sync, sala["uids"][outro],
                             base["nome"], base["genero"]))
                     sala["iniciou"] = True
+                    sala.setdefault("codigo", codigo)
+                    sala.setdefault("cor_presets_pendentes",
+                                    [None, None])
+                    if cor_presets:
+                        sala["cor_presets_pendentes"][livre] = \
+                            cor_presets
+                    _inicializar_cores_sala(codigo, sala)
                     cor = livre == 0
                     await enviar(ws, {"tipo": "sala", "codigo": codigo,
                                       "cor": "brancas" if cor else "pretas",
@@ -666,6 +726,7 @@ async def tratar(ws):
                                       "janela_retomada_seg":
                                           JANELA_RETOMADA_SEG,
                                       **info_sala(sala, 1 - livre)})
+                    await _enviar_cor_estado(codigo, sala)
                 else:
                     await enviar(ws, {"tipo": "erro", "mensagem": "Sala não encontrada ou cheia"})
             elif tipo == "retomar":
@@ -712,8 +773,10 @@ async def tratar(ws):
                         time.monotonic() - caiu_em > JANELA_RETOMADA_SEG
                     uid_ret = None
                     if dados.get("token"):
-                        uid_ret = await asyncio.to_thread(
-                            validar_id_token, dados["token"])
+                        identidade_ret = await asyncio.to_thread(
+                            validar_identidade, dados["token"])
+                        uid_ret = _registrar_identidade(
+                            estado, identidade_ret)
                     if expirada:
                         await _finalizar_abandono_expirado(
                             alvo, sala, indice)
@@ -760,6 +823,10 @@ async def tratar(ws):
                             estado["uid"] = uid
                             await enviar(ws, _snapshot_retomada(
                                 alvo, sala, indice))
+                            if sala["iniciou"]:
+                                _inicializar_cores_sala(alvo, sala)
+                                await enviar(ws, _cor_payload_para(
+                                    sala, indice))
                             outro_ws = sala["jogadores"][1 - indice]
                             if outro_ws is not None:
                                 await enviar(outro_ws, {
@@ -797,6 +864,7 @@ async def tratar(ws):
                                              {"tipo": "oponente_saiu"})
                         if all(j is None for j in sala["jogadores"]):
                             _cancelar_bot(sala)
+                            _cancelar_cores(sala)
                             salas.pop(codigo, None)
                     elif sala["iniciou"]:
                         await _finalizar_abandono_expirado(
@@ -820,9 +888,7 @@ async def tratar(ws):
                     if uid and uid != identidade["uid"]:
                         _remover_presenca(ws, estado)
                     uid = identidade["uid"]
-                    estado["provedor"] = identidade["provedor"]
-                    estado["foto_google"] = identidade.get(
-                        "foto_google", "")
+                    _registrar_identidade(estado, identidade)
                 if dados.get("nome"):
                     perfil = perfil_de(dados)
                     estado["nome"] = perfil["nome"]
@@ -849,11 +915,6 @@ async def tratar(ws):
                     # carteira zerada + pack padrao, se faltarem
                     asyncio.create_task(
                         asyncio.to_thread(garantir_conta, uid))
-                    if estado.get("foto_google"):
-                        asyncio.create_task(asyncio.to_thread(
-                            _sincronizar_foto_google_uid, uid,
-                            estado.get("provedor", ""),
-                            estado.get("foto_google", "")))
                     await enviar(ws, {"tipo": "autenticado", "ok": True,
                         "banido": False, "mensagem": ""})
                     # Resumo (pedidos/correio) assincrono, DEPOIS do
@@ -866,8 +927,10 @@ async def tratar(ws):
                 # creditar(). Convidado local nem chega aqui (sem
                 # token, o cliente credita so no saldo local).
                 if dados.get("token"):
-                    uid = await asyncio.to_thread(
-                        validar_id_token, dados["token"]) or uid
+                    identidade = await asyncio.to_thread(
+                        validar_identidade, dados["token"])
+                    uid = _registrar_identidade(
+                        estado, identidade) or uid
                 partida_id = str(dados.get("partida_id", ""))
                 resultado = str(dados.get("resultado", ""))
                 dificuldade = str(dados.get("dificuldade", "medio"))
@@ -921,9 +984,7 @@ async def tratar(ws):
                         "xp_delta": 0, "carteira": None})
                 else:
                     uid = identidade["uid"]
-                    estado["provedor"] = identidade["provedor"]
-                    estado["foto_google"] = identidade.get(
-                        "foto_google", "")
+                    _registrar_identidade(estado, identidade)
                     gratis_local = dados.get("gratis")
                     xp_local = dados.get("xp")
                     if type(gratis_local) is not int \
@@ -941,8 +1002,10 @@ async def tratar(ws):
                 # conexao. Preco/saldo/posse decidem no servidor
                 # (comprar()); aqui so autentica e repassa o veredito.
                 if dados.get("token"):
-                    uid = await asyncio.to_thread(
-                        validar_id_token, dados["token"]) or uid
+                    identidade = await asyncio.to_thread(
+                        validar_identidade, dados["token"])
+                    uid = _registrar_identidade(
+                        estado, identidade) or uid
                 skin_id = str(dados.get("skin_id", ""))[:64]
                 moeda = str(dados.get("moeda", ""))[:16]
                 ban = await asyncio.to_thread(verificar_banimento, uid) \
@@ -969,9 +1032,7 @@ async def tratar(ws):
                     validar_identidade, dados.get("token", ""))
                 if identidade:
                     uid = identidade["uid"]
-                    estado["provedor"] = identidade["provedor"]
-                    estado["foto_google"] = identidade.get(
-                        "foto_google", "")
+                    _registrar_identidade(estado, identidade)
                 perfil = perfil_de(dados)
                 ban = await asyncio.to_thread(verificar_banimento, uid) \
                     if identidade else None
@@ -1004,8 +1065,20 @@ async def tratar(ws):
                     entrada = await _nova_entrada_fila(
                         ws, estado, uid, "google.com", perfil,
                         "ranqueada")
-                    fila_ranqueada.append(entrada)
-                    await _tentar_parear_ranqueada()
+                    cor_presets, cor_erro = \
+                        _validar_cor_presets_perfil(
+                            dados, uid, entrada["perfil"],
+                            "google.com")
+                    if cor_erro:
+                        await enviar(ws, {
+                            "tipo": "ranqueada_erro",
+                            "motivo": cor_erro,
+                            "mensagem": _mensagem_cor(cor_erro)})
+                    else:
+                        entrada["cor_presets"] = cor_presets
+                        fila_ranqueada.append(entrada)
+                    if entrada in fila_ranqueada:
+                        await _tentar_parear_ranqueada()
                     if entrada in fila_ranqueada:
                         _agendar_bot_fila(entrada, "ranqueada")
                     # pareado: o estado ganhou codigo/cor na fila
@@ -1030,9 +1103,7 @@ async def tratar(ws):
                         validar_identidade, dados["token"])
                     if identidade:
                         uid = identidade["uid"]
-                        estado["provedor"] = identidade["provedor"]
-                        estado["foto_google"] = identidade.get(
-                            "foto_google", "")
+                        _registrar_identidade(estado, identidade)
                 provedor = estado.get("provedor", "") if uid else ""
                 ban = await asyncio.to_thread(verificar_banimento, uid) \
                     if uid else None
@@ -1068,8 +1139,18 @@ async def tratar(ws):
                     codigo, cor = None, None
                     entrada = await _nova_entrada_fila(
                         ws, estado, uid, provedor, perfil, "classico")
-                    fila_classico.append(entrada)
-                    await _tentar_parear_classico()
+                    cor_presets, cor_erro = \
+                        _validar_cor_presets_perfil(
+                            dados, uid, entrada["perfil"], provedor)
+                    if cor_erro:
+                        await enviar(ws, {
+                            "tipo": "classico_erro",
+                            "motivo": cor_erro,
+                            "mensagem": _mensagem_cor(cor_erro)})
+                    else:
+                        entrada["cor_presets"] = cor_presets
+                        fila_classico.append(entrada)
+                        await _tentar_parear_classico()
                     codigo, cor = estado["codigo"], estado["cor"]
                     if entrada in fila_classico:
                         _agendar_bot_fila(entrada, "classico")
@@ -1095,6 +1176,12 @@ async def tratar(ws):
                     _sistema_na_conexao(ws, estado, dados))
             elif tipo == "dev":
                 await _tratar_dev(ws, estado, dados)
+            elif tipo in ("cor_estado", "cor_escolher", "cor_pedir",
+                          "cor_pedido_responder", "cor_confirmar",
+                          "cor_presets"):
+                await _tratar_cor(ws, estado, dados)
+                codigo, cor, uid = (estado["codigo"], estado["cor"],
+                                    estado["uid"])
             elif tipo == "lance" and codigo in salas:
                 sala = salas[codigo]
                 if cor is None:
@@ -1170,6 +1257,7 @@ async def tratar(ws):
                         await enviar(jogador, {"tipo": "oponente_saiu"})
                 if all(j is None for j in sala["jogadores"]):
                     _cancelar_bot(sala)
+                    _cancelar_cores(sala)
                     del salas[codigo]
 
 def _casa_valida(casa):
@@ -1606,6 +1694,54 @@ def validar_id_token(token):
     identidade = validar_identidade(token)
     return identidade["uid"] if identidade else None
 
+def _agendar_sincronizacao_foto(uid, provedor, foto_google):
+    """Agenda (sem travar a conexao) a gravacao da claim picture
+    em fotos_perfil/{uid}. Chamado em TODO caminho que valida um
+    token Google: autenticar/presenca, criar/entrar, filas,
+    sistema, recompensa e compra. Antes so autenticar/estado/
+    preload/foto_equipar sincronizavam: quem entrava direto pra
+    sala/fila nunca gravava a foto e o amigo via o padrao offline.
+    Dedupe por (uid,url) ja confirmada/em voo."""
+    if not uid or provedor != "google.com" \
+            or not _url_foto_google_valida(foto_google):
+        return False
+    chave = (uid, foto_google)
+    with _cache_lock:
+        if _foto_sync_confirmadas.get(uid) == foto_google \
+                or chave in _foto_sync_pendentes:
+            return False
+        _foto_sync_pendentes.add(chave)
+    async def tarefa():
+        try:
+            if await asyncio.to_thread(verificar_banimento, uid):
+                return
+            await asyncio.to_thread(
+                _sincronizar_foto_google_uid, uid, provedor,
+                foto_google)
+        finally:
+            with _cache_lock:
+                _foto_sync_pendentes.discard(chave)
+    try:
+        asyncio.create_task(tarefa())
+    except RuntimeError:
+        with _cache_lock:
+            _foto_sync_pendentes.discard(chave)
+        return False
+    return True
+
+def _registrar_identidade(estado, identidade, agendar_foto=True):
+    """Grava provedor/foto da claim na conexao e agenda o sync da
+    foto Google (preservando escolha skin/custom/padrao)."""
+    if not identidade:
+        return None
+    estado["provedor"] = identidade.get("provedor", "")
+    estado["foto_google"] = identidade.get("foto_google", "")
+    if agendar_foto:
+        _agendar_sincronizacao_foto(
+            identidade["uid"], estado["provedor"],
+            estado["foto_google"])
+    return identidade["uid"]
+
 # --- Firestore via REST com service account (so servidor escreve) ---
 # Sem service account nao ha como escrever com seguranca: usar o
 # token do jogador exigiria regra permitindo ele escrever o proprio
@@ -1642,6 +1778,7 @@ CACHE_NICK_TTL = 300.0
 CACHE_PERFIL_REG_TTL = 180.0
 CACHE_PERFIL_PUB_TTL = 60.0
 CACHE_FOTO_TTL = 60.0
+CACHE_PINTURA_TTL = 60.0
 CACHE_AMIGOS_TTL = 30.0
 CACHE_CORREIO_TTL = 30.0
 CACHE_HEARTBEAT_TTL = 600.0
@@ -1651,7 +1788,10 @@ _cache_ban = {}            # uid -> (expira, doc|None)
 _cache_nick = {}           # nick minusculo -> (expira, (uid,nome,genero))
 _cache_perfil_reg = {}     # uid -> (expira, campos de perfis/{uid})
 _cache_perfil_pub = {}     # uid -> (expira, {xp,pontos,skins,foto})
-_cache_foto = {}           # uid -> (expira, doc fotos_perfil|{})
+_cache_foto = {}           # uid -> (expira, doc fotos_perfil)
+_cache_pintura = {}        # uid -> (expira, doc pinturas)
+_foto_sync_confirmadas = {}  # uid -> foto_google ja gravada
+_foto_sync_pendentes = set()  # (uid, foto_google) em voo
 _cache_amigos = {}         # uid -> (expira, (amigos, pedidos) crus)
 _cache_correio = {}        # uid -> (expira, (itens, nao_lidos))
 _cache_heartbeat = {}      # uid -> {dia,tempo,em,em_partida,exp}
@@ -1704,6 +1844,11 @@ def _invalidar_caches(writes):
             _cache_apagar(_cache_perfil_reg, chave)
         elif colecao == "fotos_perfil":
             _cache_apagar(_cache_foto, chave)
+            _cache_apagar(_cache_perfil_pub, chave)
+            with _cache_lock:
+                _foto_sync_confirmadas.pop(chave, None)
+        elif colecao == "pinturas":
+            _cache_apagar(_cache_pintura, chave)
             _cache_apagar(_cache_perfil_pub, chave)
         elif colecao in ("carteiras", "ranqueada", "inventarios"):
             _cache_apagar(_cache_perfil_pub, chave)
@@ -2424,11 +2569,61 @@ def calcular_pontos_ranqueada(capturas, capturas_oponente, resultado):
             "valor_perdido": valor_perdido,
             "saldo_capturas": valor_capturado - valor_perdido,
             "base": base, "bonus_capturas": bonus,
+            "bonus": bonus_aplicado,
             "bonus_lista": bonus_lista,
             "bonus_aplicado": bonus_aplicado,
             "bonus_perdido": bonus - bonus_aplicado,
-            "ajuste_resultado": ajuste,
+            "ajuste": ajuste, "ajuste_resultado": ajuste,
+            "requisito_patente": None, "teto_patente": None,
+            "ajuste_teto": 0,
             "total": base + bonus_aplicado + ajuste}
+
+# Teto por partida: literalmente 30% do requisito do nivel de
+# patente ATUAL (antes do credito), independente de quantos
+# pontos ja tem dentro do nivel/faltam pro proximo. Escravo:
+# requisito 500 -> teto 150, tenha 0 ou 499 pontos no nivel.
+# Vale pra toda ranqueada (humano e bot disfarcado) e substitui
+# o antigo teto fixo agressivo contra bot; o anti-farm diario
+# contra bot e o teto por par continuam separados.
+PATENTE_TETO_NUMERADOR = 30
+PATENTE_TETO_DENOMINADOR = 100
+
+def teto_patente(indice):
+    """(requisito_patente, teto_patente) do nivel `indice`."""
+    indice = max(0, min(PATENTE_INDICE_MAXIMO, int(indice)))
+    requisito = requisito_patente(indice)
+    return requisito, (requisito * PATENTE_TETO_NUMERADOR
+                       // PATENTE_TETO_DENOMINADOR)
+
+def aplicar_teto_patente(detalhe, indice_patente=None,
+                         pontos_antes=None):
+    """Copia do detalhe com total capado em 30% do requisito do
+    nivel atual. Idempotente (reaplicar nao corta 2x) e mantem
+    base + bonus + ajuste == total, com ajuste_teto <= 0 sendo a
+    parte do ajuste que veio do teto. O nivel vem de
+    pontos_antes quando dado (transacao, autoritativo), senao de
+    indice_patente (perfil no pareamento, exibicao sem credito)."""
+    detalhe = dict(detalhe)
+    if pontos_antes is not None:
+        indice = patente_de_pontos(pontos_antes)["indice"]
+    elif indice_patente is not None:
+        indice = int(indice_patente)
+    else:
+        indice = 0
+    requisito, teto = teto_patente(indice)
+    ajuste_teto_antigo = int(detalhe.get("ajuste_teto") or 0)
+    total_original = int(detalhe["total"]) - ajuste_teto_antigo
+    ajuste_original = int(detalhe["ajuste_resultado"]) \
+        - ajuste_teto_antigo
+    ajuste_teto = min(0, teto - total_original)
+    detalhe["requisito_patente"] = requisito
+    detalhe["teto_patente"] = teto
+    detalhe["ajuste_teto"] = ajuste_teto
+    detalhe["ajuste_resultado"] = ajuste_original + ajuste_teto
+    detalhe["ajuste"] = detalhe["ajuste_resultado"]
+    detalhe["bonus"] = detalhe["bonus_aplicado"]
+    detalhe["total"] = total_original + ajuste_teto
+    return detalhe
 
 def id_transacao_ranqueada(uid, partida_id):
     return hashlib.sha256(
@@ -2478,7 +2673,8 @@ def _write_snapshot_ranqueada(uid, campos_brutos, xp_conta, agora):
                        "fields": campos}}
 
 def _creditar_ranqueada_firestore(sa, uid, partida_id, perfil_fila,
-                                  resultado, total, agora):
+                                  resultado, total, agora,
+                                  detalhe=None):
     tx_id = id_transacao_ranqueada(uid, partida_id)
     base = f"projects/{PROJETO_FIREBASE}/databases/(default)/documents"
     for _tentativa in range(3):
@@ -2506,13 +2702,48 @@ def _creditar_ranqueada_firestore(sa, uid, partida_id, perfil_fila,
         xp_conta = int(_ler_campos({"fields": bruto_c}).get(
             "xp", 0)) if bruto_c is not None else 0
         pontos_antes = int(doc["pontos"]) if doc else 0
+        # Teto calculado DENTRO da transacao, do nivel real antes
+        # do credito (nao do perfil do pareamento, que pode ter
+        # envelhecido durante a partida).
+        detalhe_final = aplicar_teto_patente(
+            detalhe, pontos_antes=pontos_antes) \
+            if detalhe is not None else None
+        total_final = detalhe_final["total"] \
+            if detalhe_final is not None else int(total)
         motivo, novo = decidir_ranqueada(
             doc, docs[f"transacoes/{tx_id}"] is not None,
-            uid, perfil, resultado, total, xp_conta)
+            uid, perfil, resultado, total_final, xp_conta)
         genero = perfil["genero"]
         if motivo:
+            # Ja creditado: se a transacao original gravou o teto,
+            # devolve o detalhe EXATO dela (nivel pode ter mudado).
+            bruto_tx = docs[f"transacoes/{tx_id}"]
+            if detalhe_final is not None and bruto_tx is not None:
+                campos_tx_antiga = _ler_campos(
+                    {"fields": bruto_tx})
+                if "ajuste_teto" in campos_tx_antiga:
+                    ajuste_teto = int(
+                        campos_tx_antiga["ajuste_teto"])
+                    detalhe_final = dict(detalhe)
+                    detalhe_final.update(
+                        requisito_patente=int(campos_tx_antiga.get(
+                            "requisito_patente") or 0),
+                        teto_patente=int(campos_tx_antiga.get(
+                            "teto_patente") or 0),
+                        ajuste_teto=ajuste_teto,
+                        ajuste_resultado=int(
+                            detalhe["ajuste_resultado"])
+                            - int(detalhe.get("ajuste_teto") or 0)
+                            + ajuste_teto,
+                        total=int(campos_tx_antiga.get(
+                            "pontos_delta") or 0))
+                    detalhe_final["ajuste"] = \
+                        detalhe_final["ajuste_resultado"]
+                    detalhe_final["bonus"] = \
+                        detalhe_final["bonus_aplicado"]
             _fs(sa, "POST", ":rollback", {"transaction": tx})
             return {"creditado": False, "motivo": motivo,
+                    "detalhe": detalhe_final,
                     "pontos_antes": pontos_antes,
                     "pontos_totais": pontos_antes,
                     "patente_antes": patente_de_pontos(pontos_antes, genero),
@@ -2525,7 +2756,16 @@ def _creditar_ranqueada_firestore(sa, uid, partida_id, perfil_fila,
                              "origem": "ranqueada",
                              "partida_id": partida_id,
                              "resultado": resultado,
-                             "pontos_delta": int(total),
+                             "pontos_delta": int(total_final),
+                             "requisito_patente": int(
+                                 detalhe_final["requisito_patente"])
+                                 if detalhe_final else 0,
+                             "teto_patente": int(
+                                 detalhe_final["teto_patente"])
+                                 if detalhe_final else 0,
+                             "ajuste_teto": int(
+                                 detalhe_final["ajuste_teto"])
+                                 if detalhe_final else 0,
                              "gratis_delta": 0, "paga_delta": 0,
                              "xp_delta": 0})
         campos_tx["criado_em"] = {"timestampValue": carimbo}
@@ -2540,15 +2780,21 @@ def _creditar_ranqueada_firestore(sa, uid, partida_id, perfil_fila,
         if status == 200:
             _invalidar_caches(writes)
             return {"creditado": True, "motivo": "",
+                    "detalhe": detalhe_final,
                     "pontos_antes": pontos_antes,
                     "pontos_totais": novo["pontos"],
                     "patente_antes": patente_de_pontos(pontos_antes, genero),
                     "patente_depois": patente_de_pontos(novo["pontos"], genero)}
     return {"creditado": False, "motivo": "conflito",
+            "detalhe": aplicar_teto_patente(
+                detalhe,
+                indice_patente=(perfil or {}).get("patente_indice", 0))
+                if detalhe is not None else None,
             "pontos_antes": None, "pontos_totais": None,
             "patente_antes": None, "patente_depois": None}
 
-def creditar_ranqueada(uid, partida_id, perfil, resultado, total):
+def creditar_ranqueada(uid, partida_id, perfil, resultado, total,
+                       detalhe=None):
     """Credita os pontos (sincrono; via asyncio.to_thread). Sem
     service account NAO inventa saldo local: devolve o calculo com
     creditado=false/backend_nao_configurado e patente desconhecida
@@ -2563,14 +2809,23 @@ def creditar_ranqueada(uid, partida_id, perfil, resultado, total):
                 _memoria["tx_ranqueada"].add(tx_id)
                 motivo = "backend_nao_configurado"
         return {"creditado": False, "motivo": motivo,
+                "detalhe": aplicar_teto_patente(
+                    detalhe, indice_patente=(perfil or {}).get(
+                        "patente_indice", 0))
+                    if detalhe is not None else None,
                 "pontos_antes": None, "pontos_totais": None,
                 "patente_antes": None, "patente_depois": None}
     try:
         return _creditar_ranqueada_firestore(
-            sa, uid, partida_id, perfil, resultado, total, time.time())
+            sa, uid, partida_id, perfil, resultado, total, time.time(),
+            detalhe=detalhe)
     except Exception as e:  # rede/credencial: jogo nunca trava
         print("creditar_ranqueada falhou:", type(e).__name__, e)
         return {"creditado": False, "motivo": "backend_indisponivel",
+                "detalhe": aplicar_teto_patente(
+                    detalhe, indice_patente=(perfil or {}).get(
+                        "patente_indice", 0))
+                    if detalhe is not None else None,
                 "pontos_antes": None, "pontos_totais": None,
                 "patente_antes": None, "patente_depois": None}
 
@@ -2615,10 +2870,11 @@ def _captura_do_lance(tabuleiro, lance):
 # Anti-farm da ranqueada contra bot (o bot nao pode virar fabrica
 # de patente): no maximo BOT_RANQUEADA_MAX_DIA partidas CREDITADAS
 # por dia contra bot (contador persistido em progresso/{uid} +
-# memoria) e pontos positivos (vitoria/empate) capados em
-# BOT_RANQUEADA_TETO_PONTOS por partida; derrota credita normal
-# (pela formula comum). Acima do teto diario a partida joga igual,
-# so nao credita (motivo generico teto_diario, sem revelar bot).
+# memoria). Pontos por partida seguem o teto geral de patente
+# (30% do requisito do nivel atual, aplicar_teto_patente), sem
+# teto fixo extra contra bot. Acima do teto diario a partida
+# joga igual, so nao credita (motivo generico teto_diario, sem
+# revelar bot).
 #
 # Piedade: sequencia de >= PIEDADE_LIMIAR resultados ruins no
 # multiplayer (derrota, ou empate por afogamento SOFRIDO — rei do
@@ -2634,7 +2890,6 @@ ESPERA_BOT_RANQUEADA_SEG = 10.0  # fila ranqueada sem par -> bot
 PIEDADE_LIMIAR = 6
 PIEDADE_ESPERA_FATOR = 0.35      # espera do bot com piedade ativa
 BOT_RANQUEADA_MAX_DIA = 3        # partidas creditadas/dia contra bot
-BOT_RANQUEADA_TETO_PONTOS = 30   # teto de pontos positivos vs bot
 BOT_DELAY_MIN_SEG = 0.7          # delay "humano" do lance do bot
 BOT_DELAY_MAX_SEG = 3.2
 REVANCHE_VALIDADE_SEG = 60
@@ -2683,7 +2938,12 @@ def _foto_publica(doc, skin_possui=None):
     return _foto_padrao()
 
 def _docs_foto_lote(sa, uids):
-    """{uid: doc fotos_perfil ou {}} com cache + um batchGet."""
+    """{uid: doc fotos_perfil ou {}} com cache + um batchGet.
+    Doc AUSENTE nao entra no cache: era um dos motivos da foto
+    nao aparecer pro amigo — a primeira leitura (antes do sync
+    da claim gravar) cacheava {} por CACHE_FOTO_TTL e escondia
+    a foto recem-gravada; com a corrida leitura/sync, o {} velho
+    ainda podia ser regravado no cache depois da invalidacao."""
     saida, faltam = {}, []
     for outro_uid in dict.fromkeys(u for u in uids if u):
         doc = _cache_pegar(_cache_foto, outro_uid)
@@ -2696,8 +2956,11 @@ def _docs_foto_lote(sa, uids):
             sa, [f"fotos_perfil/{u}" for u in faltam])
         for outro_uid in faltam:
             doc = docs.get(f"fotos_perfil/{outro_uid}") or {}
-            _cache_guardar(_cache_foto, outro_uid, doc,
-                           CACHE_FOTO_TTL)
+            if doc:
+                _cache_guardar(_cache_foto, outro_uid, doc,
+                               CACHE_FOTO_TTL)
+            else:
+                _cache_apagar(_cache_foto, outro_uid)
             saida[outro_uid] = doc
     return saida
 
@@ -2763,19 +3026,25 @@ def _sincronizar_foto_google(sa, uid, provedor, foto_google):
             novo["foto_tipo"] = "google"
         return novo, [_write_foto(uid, novo, agora)]
     doc = _executar_transacao(
-        sa, funcao, prefetch=[f"fotos_perfil/{uid}"])
-    _cache_guardar(_cache_foto, uid, doc or {}, CACHE_FOTO_TTL)
+        sa, funcao, prefetch=[f"fotos_perfil/{uid}",
+                f"pinturas/{uid}"])
+    if doc:
+        _cache_guardar(_cache_foto, uid, doc, CACHE_FOTO_TTL)
+        with _cache_lock:
+            _foto_sync_confirmadas[uid] = foto_google
     return doc or {}
 
 def _sincronizar_foto_google_uid(uid, provedor, foto_google):
     sa = _service_account()
     if sa is None or not uid:
-        return
+        return {}
     try:
-        _sincronizar_foto_google(sa, uid, provedor, foto_google)
+        return _sincronizar_foto_google(
+            sa, uid, provedor, foto_google)
     except Exception as e:
         print("sincronizar foto google falhou:",
               type(e).__name__, e)
+        return {}
 
 def _equipar_foto(sa, uid, reserva, dados):
     """Acao foto_equipar: cliente pede, servidor valida e grava.
@@ -2825,6 +3094,232 @@ def _equipar_foto(sa, uid, reserva, dados):
                 _url_foto_google_valida(novo.get("foto_google")))}), \
             [_write_foto(uid, novo, agora)]
     resultado = _executar_transacao(sa, funcao, prefetch=prefetch)
+    if resultado.get("ok") and reserva.get("provedor") == "google.com" \
+            and _url_foto_google_valida(reserva.get("foto_google")):
+        with _cache_lock:
+            _foto_sync_confirmadas[uid] = reserva["foto_google"]
+    return resultado
+
+# --- Pintura das pecas (server-authoritative) ---
+# pinturas/{uid} e SERVER-ONLY (catch-all fechado das regras):
+# {uid, presets:["#RRGGBB" x3], camadas:{"padrao:dama":
+# {pele,iris,acessorio,sincronizadas:[...]}}, versao,
+# atualizado_em}. Cliente salva via sistema pintura_salvar;
+# servidor valida tudo e devolve a pintura normalizada. Preset
+# aceita qualquer cor viva e tambem branco/preto (sem paleta
+# fechada): so o formato hex e travado. Camada ""/null = sem
+# pintura naquela camada (cor original da arte). sincronizadas
+# = camadas ligadas ao preset escolhido na sala (subset de
+# pele/iris/acessorio). Acessorio do pack natal e travado
+# (enfeites de cor fixa): valor enviado e IGNORADO (vira "")
+# e sai de sincronizadas, sem recusar o resto da pintura.
+PINTURA_PRESETS_PADRAO = ["#FFFFFF", "#000000", "#8B5CF6"]
+PINTURA_CAMADAS = ("pele", "iris", "acessorio")
+PINTURA_MAX_CAMADAS = 48
+PINTURA_MAX_BYTES = 8192
+_HEX_COR_RE = re.compile(r"^#?([0-9A-Fa-f]{6}|[0-9A-Fa-f]{3})$")
+
+def _normalizar_hex(valor):
+    """'#RRGGBB' maiusculo ou None. Aceita RRGGBB e #RGB."""
+    if not isinstance(valor, str):
+        return None
+    m = _HEX_COR_RE.match(valor.strip())
+    if not m:
+        return None
+    digitos = m.group(1).upper()
+    if len(digitos) == 3:
+        digitos = "".join(c * 2 for c in digitos)
+    return "#" + digitos
+
+def _validar_presets(valor):
+    """[3 hex normalizados] ou None."""
+    if not isinstance(valor, (list, tuple)) or len(valor) != 3:
+        return None
+    presets = [_normalizar_hex(v) for v in valor]
+    return presets if all(presets) else None
+
+def _pintura_padrao():
+    return {"presets": list(PINTURA_PRESETS_PADRAO), "camadas": {}}
+
+def _packs_pintura_conhecidos():
+    """{pack: {pecas com skin conhecida}} do catalogo do servidor
+    (loja dinamica + pool do gacha) + pack padrao completo."""
+    packs = {"padrao": set(PECAS)}
+    for item in _itens_catalogo_loja().values():
+        pack = str(item.get("pack") or "")
+        peca = str(item.get("peca") or "")
+        if pack and peca in PECAS:
+            packs.setdefault(pack, set()).add(peca)
+    for entrada in globals().get("GACHA_POOL", []):
+        pack = str(entrada.get("pack") or "")
+        peca = str(entrada.get("peca") or "")
+        if pack and peca in PECAS:
+            packs.setdefault(pack, set()).add(peca)
+    return packs
+
+def _normalizar_chave_camada(chave, packs):
+    """'padrao:dama' canonico ou None. Aceita tambem
+    'natal_dama:dama' e 'natal_dama' (skin_id) e normaliza pra
+    pack:peca. Skin/peca desconhecida ou peca que nao bate com a
+    skin = None."""
+    if not isinstance(chave, str) or len(chave) > 80:
+        return None
+    texto = chave.strip().lower()
+    if ":" in texto:
+        esquerda, _, peca = texto.partition(":")
+    else:
+        esquerda, peca = texto, ""
+    if peca and peca not in PECAS:
+        return None
+    # Forma skin_id: padrao_dama / natal_dama / item do catalogo.
+    catalogo = _itens_catalogo_loja()
+    if esquerda in catalogo:
+        item = catalogo[esquerda]
+        pack, peca_skin = str(item.get("pack") or ""), item["peca"]
+        if peca and peca != peca_skin:
+            return None
+        return f"{pack}:{peca_skin}" if pack else None
+    for pack, pecas in packs.items():
+        prefixo = pack + "_"
+        if esquerda.startswith(prefixo):
+            peca_skin = esquerda[len(prefixo):]
+            if peca_skin in pecas and (not peca
+                                       or peca == peca_skin):
+                return f"{pack}:{peca_skin}"
+            return None
+    # Forma pack:peca (a canonica do protocolo).
+    if esquerda in packs and peca in packs[esquerda]:
+        return f"{esquerda}:{peca}"
+    return None
+
+def validar_pintura(dados):
+    """(pintura_normalizada|None, motivo). Puro/testavel."""
+    if not isinstance(dados, dict):
+        return None, "pintura_invalida"
+    if set(dados) - {"presets", "camadas"}:
+        return None, "pintura_invalida"
+    try:
+        tamanho = len(json.dumps(
+            dados, ensure_ascii=False,
+            separators=(",", ":")).encode("utf-8"))
+    except (TypeError, ValueError):
+        return None, "pintura_invalida"
+    if tamanho > PINTURA_MAX_BYTES:
+        return None, "pintura_invalida"
+    presets = _validar_presets(dados.get("presets"))
+    if presets is None:
+        return None, "pintura_invalida"
+    camadas_brutas = dados.get("camadas") or {}
+    if not isinstance(camadas_brutas, dict) \
+            or len(camadas_brutas) > PINTURA_MAX_CAMADAS:
+        return None, "pintura_invalida"
+    packs = _packs_pintura_conhecidos()
+    camadas = {}
+    for chave, valor in camadas_brutas.items():
+        canonica = _normalizar_chave_camada(chave, packs)
+        if canonica is None or canonica in camadas \
+                or not isinstance(valor, dict) \
+                or set(valor) - set(PINTURA_CAMADAS) \
+                        - {"sincronizadas"}:
+            return None, "pintura_invalida"
+        camada = {}
+        for nome in PINTURA_CAMADAS:
+            bruto = valor.get(nome)
+            if bruto is None or bruto == "":
+                camada[nome] = ""
+            else:
+                cor = _normalizar_hex(bruto)
+                if cor is None:
+                    return None, "pintura_invalida"
+                camada[nome] = cor
+        sincronizadas = valor.get("sincronizadas") or []
+        if not isinstance(sincronizadas, (list, tuple)) \
+                or len(sincronizadas) > len(PINTURA_CAMADAS) \
+                or any(x not in PINTURA_CAMADAS
+                       for x in sincronizadas) \
+                or len(set(sincronizadas)) != len(sincronizadas):
+            return None, "pintura_invalida"
+        camada["sincronizadas"] = list(sincronizadas)
+        if canonica.startswith("natal:"):
+            # Acessorio natal travado: ignora sem recusar o resto.
+            camada["acessorio"] = ""
+            camada["sincronizadas"] = [
+                x for x in camada["sincronizadas"]
+                if x != "acessorio"]
+        camadas[canonica] = camada
+    return {"presets": presets, "camadas": camadas}, ""
+
+def _pintura_publica(doc):
+    """Pintura exibivel de um doc pinturas/{uid} (ou padrao)."""
+    if not isinstance(doc, dict) or not doc:
+        return _pintura_padrao()
+    pintura, _motivo = validar_pintura({
+        "presets": doc.get("presets"),
+        "camadas": doc.get("camadas") or {}})
+    return pintura or _pintura_padrao()
+
+def _docs_pintura_lote(sa, uids):
+    """{uid: doc pinturas ou {}} com cache + um batchGet. Doc
+    ausente NAO entra no cache (mesma licao da foto: cache vazio
+    escondia a pintura recem-salva ate o TTL)."""
+    saida, faltam = {}, []
+    for outro_uid in dict.fromkeys(u for u in uids if u):
+        doc = _cache_pegar(_cache_pintura, outro_uid)
+        if doc is _CACHE_MISS:
+            faltam.append(outro_uid)
+        else:
+            saida[outro_uid] = doc or {}
+    if faltam:
+        docs = _ler_varios(sa, [f"pinturas/{u}" for u in faltam])
+        for outro_uid in faltam:
+            doc = docs.get(f"pinturas/{outro_uid}") or {}
+            if doc:
+                _cache_guardar(_cache_pintura, outro_uid, doc,
+                               CACHE_PINTURA_TTL)
+            else:
+                _cache_apagar(_cache_pintura, outro_uid)
+            saida[outro_uid] = doc
+    return saida
+
+def _pinturas_lote(sa, uids):
+    return {u: _pintura_publica(doc)
+            for u, doc in _docs_pintura_lote(sa, uids).items()}
+
+def _pintura_do_uid(sa, uid):
+    if not uid or sa is None:
+        return _pintura_padrao()
+    try:
+        return _pinturas_lote(sa, [uid]).get(
+            uid, _pintura_padrao())
+    except Exception as e:
+        print("pintura do uid falhou:", type(e).__name__, e)
+        return _pintura_padrao()
+
+def _pintura_do_uid_sync(uid):
+    return _pintura_do_uid(_service_account(), uid)
+
+def _salvar_pintura(sa, uid, dados):
+    """Acao sistema pintura_salvar: valida e grava pinturas/{uid}
+    (server-only). Devolve a pintura normalizada gravada."""
+    pintura, motivo = validar_pintura(dados)
+    if pintura is None:
+        return _sis(False, motivo or "pintura_invalida",
+                    "Pintura inválida: confere os presets (3 cores "
+                    "hex) e as camadas.")
+    agora = time.time()
+    doc = {"uid": uid, "presets": pintura["presets"],
+           "camadas": pintura["camadas"], "versao": 1}
+    def funcao(ler, listar, ler_bruto):
+        campos = _campos(doc)
+        campos["atualizado_em"] = {"timestampValue": _carimbo(agora)}
+        return _sis(True, dados={
+            "pintura": pintura, "presets": pintura["presets"]}), [{
+            "update": {"name": _nome_doc(f"pinturas/{uid}"),
+                       "fields": campos}}]
+    resultado = _executar_transacao(sa, funcao)
+    if resultado.get("ok"):
+        _cache_guardar(_cache_pintura, uid, doc, CACHE_PINTURA_TTL)
+        _cache_apagar(_cache_perfil_pub, uid)
     return resultado
 
 def _perfil_publico_sync(uid, nome, genero, com_skins=True):
@@ -2840,7 +3335,9 @@ def _perfil_publico_sync(uid, nome, genero, com_skins=True):
               "patente": patente["nome"],
               "patente_rotulo": patente["rotulo"],
               "patente_indice": patente["indice"],
-              "skins_equipadas": {}, "foto": _foto_padrao()}
+              "skins_equipadas": {}, "foto": _foto_padrao(),
+              "pintura": _pintura_padrao(),
+              "presets": list(PINTURA_PRESETS_PADRAO)}
     if not uid:
         return perfil
     sa = _service_account()
@@ -2871,20 +3368,28 @@ def _perfil_publico_sync(uid, nome, genero, com_skins=True):
                 "pontos": int((docs[f"ranqueada/{uid}"] or {}).get(
                     "pontos") or 0),
                 "skins": skins,
-                "foto": _foto_do_uid(sa, uid)}
+                "foto": _foto_do_uid(sa, uid),
+                "pintura": _pintura_do_uid(sa, uid)}
             _cache_guardar(_cache_perfil_pub, uid, dados,
                            CACHE_PERFIL_PUB_TTL)
-        if not dados.get("foto"):
-            dados["foto"] = _foto_do_uid(sa, uid)
-            _cache_guardar(_cache_perfil_pub, uid, dados,
-                           CACHE_PERFIL_PUB_TTL)
+        # Foto/pintura resolvidas do documento (cache proprio,
+        # invalidado na escrita) a cada perfil: o cache de perfil
+        # nao pode segurar foto padrao/pintura velha depois do
+        # sync da claim ou de um pintura_salvar.
+        dados["foto"] = _foto_do_uid(sa, uid)
+        dados["pintura"] = _pintura_do_uid(sa, uid)
         perfil["nivel"] = nivel_de_xp(dados["xp"])
         patente = patente_de_pontos(dados["pontos"], genero)
         perfil.update(patente=patente["nome"],
                       patente_rotulo=patente["rotulo"],
                       patente_indice=patente["indice"],
                       skins_equipadas=dict(dados.get("skins") or {}),
-                      foto=dados.get("foto") or _foto_padrao())
+                      foto=dados.get("foto") or _foto_padrao(),
+                      pintura=dados.get("pintura")
+                          or _pintura_padrao(),
+                      presets=list((dados.get("pintura") or {})
+                                   .get("presets")
+                                   or PINTURA_PRESETS_PADRAO))
     except Exception as e:
         print("perfil publico falhou:", type(e).__name__, e)
     return perfil
@@ -2917,6 +3422,7 @@ def _sair_sala_encerrada(ws, estado):
             sala["jogadores"][i] = None
     if all(j is None for j in sala["jogadores"]):
         _cancelar_bot(sala)
+        _cancelar_cores(sala)
         salas.pop(codigo, None)
 
 def _cancelar_tarefa(tarefa):
@@ -2970,9 +3476,14 @@ def _montar_sala_fila(lados, modo, bot=None):
     """lados = [brancas, pretas], cada um {ws|None, uid, perfil,
     provedor, estado?}. Cria a sala iniciada; quem chama avisa."""
     codigo = novo_codigo()
-    sala = {"jogadores": [lados[0]["ws"], lados[1]["ws"]],
+    sala = {"codigo": codigo,
+            "jogadores": [lados[0]["ws"], lados[1]["ws"]],
             "perfis": [lados[0]["perfil"], lados[1]["perfil"]],
             "uids": [lados[0]["uid"], lados[1]["uid"]],
+            "cores": None,
+            "cor_presets_pendentes": [
+                lados[0].get("cor_presets"),
+                lados[1].get("cor_presets")],
             "provedores": [lados[0].get("provedor", ""),
                            lados[1].get("provedor", "")],
             "ranqueada": modo == "ranqueada",
@@ -2987,6 +3498,7 @@ def _montar_sala_fila(lados, modo, bot=None):
     return codigo, sala
 
 async def _avisar_pareado(codigo, sala, lados, modo):
+    _inicializar_cores_sala(codigo, sala)
     for i, lado in enumerate(lados):
         if lado["ws"] is None:
             continue
@@ -3003,6 +3515,7 @@ async def _avisar_pareado(codigo, sala, lados, modo):
             "token_retomada": _emitir_token_retomada(sala, i),
             "janela_retomada_seg": JANELA_RETOMADA_SEG,
             **info_sala(sala, i)})
+    await _enviar_cor_estado(codigo, sala)
 
 async def _tentar_parear(fila, modo):
     """FIFO: pareia os dois primeiros reais compativeis (mesmo uid
@@ -3029,6 +3542,7 @@ async def _tentar_parear(fila, modo):
         ordem = [a, b] if secrets.choice([True, False]) else [b, a]
         lados = [{"ws": e["ws"], "uid": e["uid"],
                   "perfil": e["perfil"], "provedor": e["provedor"],
+                  "cor_presets": e.get("cor_presets"),
                   "estado": e["estado"]} for e in ordem]
         codigo, sala = _montar_sala_fila(lados, modo)
         await _avisar_pareado(codigo, sala, lados, modo)
@@ -3169,11 +3683,16 @@ def _gerar_bot(entrada, modo, nick):
     elif indice >= 21 and _rng.random() < 0.6:
         peca = _rng.choice(PECAS)
         skins = {peca: f"natal_{peca}"}
+    presets_bot = _rng.sample([
+        "#FFFFFF", "#000000", "#EF4444", "#F97316", "#FACC15",
+        "#22C55E", "#06B6D4", "#3B82F6", "#8B5CF6", "#EC4899"], 3)
     perfil = {"nome": nick, "genero": genero, "nivel": nivel,
               "patente": patente["nome"],
               "patente_rotulo": patente["rotulo"],
               "patente_indice": indice, "skins_equipadas": skins,
-              "foto": _foto_padrao()}
+              "foto": _foto_padrao(),
+              "pintura": {"presets": presets_bot, "camadas": {}},
+              "presets": presets_bot}
     interno = {"estilo": _rng.choice(_BOT_ESTILOS), "forca": forca,
                "patente_indice": indice, "piedade": piedade,
                "tarefa": None, "indice": None}
@@ -3197,6 +3716,7 @@ async def _criar_partida_bot(entrada, modo):
     humano = {"ws": entrada["ws"], "uid": entrada["uid"],
               "perfil": entrada["perfil"],
               "provedor": entrada["provedor"],
+              "cor_presets": entrada.get("cor_presets"),
               "estado": entrada["estado"]}
     bot_lado = {"ws": None, "uid": None, "perfil": perfil_bot,
                 "provedor": "", "estado": None}
@@ -3213,6 +3733,524 @@ def _cancelar_bot(sala):
     if bot:
         _cancelar_tarefa(bot.get("tarefa"))
         bot["tarefa"] = None
+
+# --- Escolha de cor na sala (multiplayer) ---
+# Toda sala iniciada (fila classico/ranqueada incl. bot
+# disfarcado, personalizada por codigo, convite de amigo e
+# revanche) entra em escolha de cor antes do primeiro lance:
+# cada lado tem 3 presets (da pintura salva no servidor; convidado
+# sem conta pode mandar cor_presets validados so pra sala) e uma
+# escolha inicial aleatoria, diferente da do oponente se possivel.
+# Protocolo:
+#   servidor -> ambos {"tipo":"cor_estado", codigo, minha,
+#     oponente, minha_indice, oponente_indice, presets_minhas,
+#     presets_oponente, confirmado_meu, confirmado_minha,
+#     confirmado_mine, confirmado_oponente, prazo (epoch|null),
+#     prazo_seg_restante, final:false, pedido|null}
+#   cliente -> {"tipo":"cor_escolher","indice":0..2}
+#     (mesma cor do oponente = cor_erro/mesma_cor + cor_estado)
+#   cliente -> {"tipo":"cor_pedir","indice":0..2}  (indice nos
+#     MEUS presets da cor que o oponente esta usando)
+#     -> oponente {"tipo":"cor_pedido","nome":..,"de_nome":..,
+#        "cor":"#RRGGBB","indice":..} + cor_estado pros dois
+#   cliente -> {"tipo":"cor_pedido_responder","aceita":bool}
+#     (aceitar troca: quem pediu fica com a cor, o outro pega uma
+#     cor diferente dos presets dele; recusar avisa quem pediu
+#     com cor_pedido_recusado)
+#   cliente -> {"tipo":"cor_confirmar"} (trava a minha escolha;
+#     o primeiro a confirmar inicia prazo de COR_PRAZO_SEG no
+#     servidor; os dois confirmados ou o prazo vencendo finaliza)
+#   cliente -> {"tipo":"cor_presets","presets":[3 hex],"token"?}
+#     (autenticado: so aceita se igual aos presets salvos na
+#     pintura do servidor; convidado: presets validados da sala)
+#   cliente -> {"tipo":"cor_estado"} (pede reenvio)
+#   servidor -> ambos {"tipo":"cor_final", minha, oponente,
+#     minha_indice, oponente_indice, presets_minhas,
+#     presets_oponente, confirmado_*, prazo:null, final:true}
+# Lance (humano ou bot) so libera depois do cor_final. Bot
+# disfarcado escolhe cor diferente e confirma apos delay curto
+# (o que tambem inicia o prazo pro humano). Reconexao reenvia
+# cor_estado/cor_final. Singleplayer nao passa por aqui.
+# DESATIVADA 2026-12-19 (Badking): visual atual, sem escolha
+# de cor, lance liberado direto. Religar junto do cliente.
+PINTURA_ATIVA = False
+COR_PRAZO_SEG = 15.0
+COR_BOT_DELAY_MIN_SEG = 0.8
+COR_BOT_DELAY_MAX_SEG = 1.8
+MENSAGENS_COR = {
+    "sem_partida": "Sem partida pra escolher cor.",
+    "aguardando_oponente": "Espera o oponente entrar pra escolher a cor.",
+    "cor_invalida": "Cor inválida.",
+    "mesma_cor": "Essa cor já é do oponente. Escolhe outra ou pede a cor dele.",
+    "cor_travada": "Tua cor já está confirmada.",
+    "cor_finalizada": "A cor já foi finalizada.",
+    "cor_pedido_invalido": "Só dá pra pedir a cor que o oponente está usando.",
+    "cor_pedido_pendente": "Já tem um pedido de cor pendente.",
+    "cor_sem_pedido": "Nenhum pedido de cor pendente.",
+    "cor_presets_invalidos": "Presets inválidos: manda 3 cores hex.",
+    "cor_presets_divergentes": "Presets diferentes dos salvos na tua pintura.",
+    "sem_login": "Sessão inválida. Entra de novo.",
+}
+
+def _mensagem_cor(motivo):
+    return MENSAGENS_COR.get(motivo, "Não consegui trocar a cor.")
+
+def _presets_do_perfil(perfil):
+    presets = _validar_presets(
+        ((perfil or {}).get("pintura") or {}).get("presets"))
+    return presets or list(PINTURA_PRESETS_PADRAO)
+
+def _novo_estado_cores(presets_lados, escolhas=None):
+    """Estado puro da escolha de cor (testavel sem sala/WS)."""
+    presets = []
+    for lado in presets_lados:
+        presets.append(_validar_presets(lado)
+                       or list(PINTURA_PRESETS_PADRAO))
+    if escolhas is None:
+        primeira = _rng.randrange(3)
+        diferentes = [i for i in range(3)
+                      if presets[1][i] != presets[0][primeira]]
+        segunda = _rng.choice(diferentes) if diferentes \
+            else _rng.randrange(3)
+        escolhas = [primeira, segunda]
+    return {"presets": presets,
+            "escolhas": [int(escolhas[0]) % 3,
+                         int(escolhas[1]) % 3],
+            "confirmados": [False, False],
+            "prazo": None, "prazo_epoch": None,
+            "final": False, "pedido": None,
+            "tarefa_prazo": None, "tarefa_bot": None}
+
+def _cor_do_lado(cores, indice):
+    return cores["presets"][indice][cores["escolhas"][indice]]
+
+def _indice_cor_diferente(cores, indice, evitar_hex):
+    opcoes = [i for i in range(3)
+              if cores["presets"][indice][i] != evitar_hex]
+    return _rng.choice(opcoes) if opcoes else None
+
+def _cores_finalizadas(sala):
+    if not PINTURA_ATIVA:
+        return True
+    cores = (sala or {}).get("cores")
+    return bool(cores and cores.get("final"))
+
+def _cancelar_cores(sala):
+    cores = (sala or {}).get("cores")
+    if not cores:
+        return
+    for campo in ("tarefa_prazo", "tarefa_bot"):
+        tarefa = cores.get(campo)
+        if tarefa is not None:
+            try:
+                atual = asyncio.current_task()
+            except RuntimeError:
+                atual = None
+            if tarefa is not atual and not tarefa.done():
+                tarefa.cancel()
+            cores[campo] = None
+
+def _inicializar_cores_sala(codigo, sala, presets_lados=None):
+    """Cria sala["cores"] uma vez (presets pendentes da entrada >
+    pintura do perfil publico) e agenda a confirmacao do bot."""
+    if sala.get("cores"):
+        return sala["cores"]
+    sala.setdefault("codigo", codigo)
+    pendentes = sala.get("cor_presets_pendentes") or [None, None]
+    if presets_lados is None:
+        presets_lados = [
+            pendentes[i] or _presets_do_perfil(sala["perfis"][i])
+            for i in (0, 1)]
+    cores = _novo_estado_cores(presets_lados)
+    if not PINTURA_ATIVA:
+        cores["final"] = True
+        cores["confirmados"] = [True, True]
+    sala["cores"] = cores
+    bot = sala.get("bot") if PINTURA_ATIVA else None
+    if bot and bot.get("indice") in (0, 1):
+        _agendar_bot_cor(codigo, sala)
+    return cores
+
+def _cor_payload_para(sala, indice):
+    """cor_estado (ou cor_final, se ja finalizou) do ponto de
+    vista do lado `indice`."""
+    if sala.get("iniciou") and not sala.get("cores"):
+        _inicializar_cores_sala(sala.get("codigo", ""), sala)
+    cores = sala.get("cores") or _novo_estado_cores(
+        [_presets_do_perfil(sala["perfis"][0]),
+         _presets_do_perfil(sala["perfis"][1])],
+        escolhas=[0, 1])
+    outro = 1 - indice
+    pedido = cores.get("pedido")
+    pedido_payload = None
+    if pedido:
+        pedido_payload = {
+            "de_mim": pedido["de"] == indice,
+            "nome": pedido.get("nome", ""),
+            "cor": pedido.get("cor", ""),
+            "indice": pedido.get("indice")}
+    restante = None
+    if cores.get("prazo") is not None and not cores.get("final"):
+        restante = max(0.0, cores["prazo"] - time.monotonic())
+    confirmado_meu = bool(cores["confirmados"][indice])
+    return {
+        "tipo": "cor_final" if cores.get("final") else "cor_estado",
+        "codigo": sala.get("codigo", ""),
+        "minha": _cor_do_lado(cores, indice),
+        "oponente": _cor_do_lado(cores, outro),
+        "minha_indice": cores["escolhas"][indice],
+        "oponente_indice": cores["escolhas"][outro],
+        "presets_minhas": list(cores["presets"][indice]),
+        "presets_oponente": list(cores["presets"][outro]),
+        "confirmado_meu": confirmado_meu,
+        "confirmado_minha": confirmado_meu,
+        "confirmado_mine": confirmado_meu,
+        "confirmado_oponente": bool(cores["confirmados"][outro]),
+        "prazo": cores.get("prazo_epoch")
+            if not cores.get("final") else None,
+        "prazo_seg_restante": restante,
+        "final": bool(cores.get("final")),
+        "pedido": pedido_payload}
+
+async def _enviar_cor_estado(codigo, sala):
+    if not PINTURA_ATIVA:
+        return
+    for i, jogador in enumerate(sala["jogadores"]):
+        if jogador is not None:
+            await enviar(jogador, _cor_payload_para(sala, i))
+
+async def _finalizar_cores(codigo, sala):
+    cores = sala.get("cores")
+    if not cores or cores.get("final") or sala.get("encerrada"):
+        return False
+    # Ultima trava: se ficou mesma cor e um lado nao confirmado
+    # tem alternativa, troca ele (confirmado nunca e mexido).
+    if _cor_do_lado(cores, 0) == _cor_do_lado(cores, 1):
+        for i in (0, 1):
+            if not cores["confirmados"][i]:
+                novo = _indice_cor_diferente(
+                    cores, i, _cor_do_lado(cores, 1 - i))
+                if novo is not None:
+                    cores["escolhas"][i] = novo
+                    break
+    cores["final"] = True
+    cores["prazo"] = None
+    cores["prazo_epoch"] = None
+    cores["pedido"] = None
+    tarefa = cores.get("tarefa_prazo")
+    if tarefa is not None:
+        try:
+            atual = asyncio.current_task()
+        except RuntimeError:
+            atual = None
+        if tarefa is not atual and not tarefa.done():
+            tarefa.cancel()
+        cores["tarefa_prazo"] = None
+    await _enviar_cor_estado(codigo, sala)  # payload vira cor_final
+    return True
+
+def _agendar_prazo_cor(codigo, sala):
+    cores = sala["cores"]
+    if cores.get("tarefa_prazo") is not None or cores.get("final"):
+        return
+    async def esperar():
+        try:
+            restante = max(0.0, (cores.get("prazo") or 0)
+                           - time.monotonic())
+            await asyncio.sleep(restante)
+        except asyncio.CancelledError:
+            return
+        if salas.get(codigo) is sala and not sala.get("encerrada"):
+            cores["tarefa_prazo"] = None
+            await _finalizar_cores(codigo, sala)
+    try:
+        cores["tarefa_prazo"] = asyncio.create_task(esperar())
+    except RuntimeError:
+        cores["tarefa_prazo"] = None
+
+def _agendar_bot_cor(codigo, sala):
+    cores = sala["cores"]
+    if cores.get("tarefa_bot") is not None or cores.get("final"):
+        return
+    bot = sala.get("bot") or {}
+    indice = bot.get("indice")
+    if indice not in (0, 1):
+        return
+    async def confirmar_bot():
+        try:
+            await asyncio.sleep(_rng.uniform(
+                COR_BOT_DELAY_MIN_SEG, COR_BOT_DELAY_MAX_SEG))
+        except asyncio.CancelledError:
+            return
+        if salas.get(codigo) is not sala or sala.get("encerrada"):
+            return
+        cores["tarefa_bot"] = None
+        # Bot sempre em cor diferente se houver alternativa.
+        if _cor_do_lado(cores, indice) == _cor_do_lado(
+                cores, 1 - indice):
+            novo = _indice_cor_diferente(
+                cores, indice, _cor_do_lado(cores, 1 - indice))
+            if novo is not None:
+                cores["escolhas"][indice] = novo
+        await _confirmar_cor(codigo, sala, indice)
+    try:
+        cores["tarefa_bot"] = asyncio.create_task(confirmar_bot())
+    except RuntimeError:
+        cores["tarefa_bot"] = None
+
+def _cor_escolher_estado(cores, indice, escolha):
+    """(ok, motivo) puro."""
+    if cores.get("final"):
+        return False, "cor_finalizada"
+    if type(escolha) is not int or escolha not in (0, 1, 2):
+        return False, "cor_invalida"
+    if cores["confirmados"][indice]:
+        return False, "cor_travada"
+    cor = cores["presets"][indice][escolha]
+    if cor == _cor_do_lado(cores, 1 - indice) and any(
+            c != cor for c in cores["presets"][indice]):
+        return False, "mesma_cor"
+    cores["escolhas"][indice] = escolha
+    cores["pedido"] = None  # estado mudou: pedido velho nao vale
+    return True, ""
+
+def _cor_confirmar_estado(cores, indice, agora=None, epoch=None):
+    """(ok, motivo, ambos_confirmados) puro. Primeiro a confirmar
+    inicia o prazo de COR_PRAZO_SEG."""
+    if cores.get("final"):
+        return False, "cor_finalizada", True
+    if cores["confirmados"][indice]:
+        return True, "", all(cores["confirmados"])
+    if _cor_do_lado(cores, indice) == _cor_do_lado(cores, 1 - indice):
+        # Mesma cor so confirma se ninguem tem alternativa.
+        if any(c != _cor_do_lado(cores, indice)
+               for c in cores["presets"][indice]) or any(
+               c != _cor_do_lado(cores, indice)
+               for c in cores["presets"][1 - indice]):
+            return False, "mesma_cor", False
+    cores["confirmados"][indice] = True
+    cores["pedido"] = None  # confirmado nao entra em troca
+    ambos = all(cores["confirmados"])
+    if not ambos and cores.get("prazo") is None:
+        agora = time.monotonic() if agora is None else agora
+        epoch = time.time() if epoch is None else epoch
+        cores["prazo"] = agora + COR_PRAZO_SEG
+        cores["prazo_epoch"] = epoch + COR_PRAZO_SEG
+    return True, "", ambos
+
+async def _confirmar_cor(codigo, sala, indice):
+    cores = _inicializar_cores_sala(codigo, sala)
+    ok, motivo, ambos = _cor_confirmar_estado(cores, indice)
+    if not ok:
+        return ok, motivo
+    if ambos:
+        await _finalizar_cores(codigo, sala)
+    else:
+        _agendar_prazo_cor(codigo, sala)
+        await _enviar_cor_estado(codigo, sala)
+    return True, ""
+
+def _cor_pedir_estado(cores, indice, escolha, nome):
+    """(ok, motivo) puro: pedir a cor que o oponente usa."""
+    if cores.get("final"):
+        return False, "cor_finalizada"
+    if type(escolha) is not int or escolha not in (0, 1, 2):
+        return False, "cor_invalida"
+    if cores["confirmados"][indice] \
+            or cores["confirmados"][1 - indice]:
+        return False, "cor_travada"
+    if cores.get("pedido"):
+        return False, "cor_pedido_pendente"
+    cor = cores["presets"][indice][escolha]
+    if cor != _cor_do_lado(cores, 1 - indice):
+        return False, "cor_pedido_invalido"
+    cores["pedido"] = {"de": indice, "indice": escolha,
+                       "cor": cor, "nome": nome}
+    return True, ""
+
+def _cor_responder_pedido_estado(cores, indice, aceita):
+    """(ok, motivo, pedido) puro. Aceitar troca as cores: quem
+    pediu fica com a cor pedida e quem aceitou pega uma cor
+    diferente dos proprios presets (preferindo a cor antiga de
+    quem pediu, se ela existir nos presets dele)."""
+    pedido = cores.get("pedido")
+    if cores.get("final"):
+        return False, "cor_finalizada", pedido
+    if not pedido or pedido["de"] == indice:
+        return False, "cor_sem_pedido", pedido
+    if any(cores["confirmados"]):
+        cores["pedido"] = None
+        return False, "cor_travada", pedido
+    if not aceita:
+        cores["pedido"] = None
+        return True, "", pedido
+    de = pedido["de"]
+    cor_pedida = pedido["cor"]
+    cor_antiga_de = _cor_do_lado(cores, de)
+    opcoes = [i for i in range(3)
+              if cores["presets"][indice][i] != cor_pedida]
+    if not opcoes:
+        cores["pedido"] = None
+        return False, "mesma_cor", pedido
+    preferida = [i for i in opcoes
+                 if cores["presets"][indice][i] == cor_antiga_de]
+    cores["escolhas"][indice] = preferida[0] if preferida \
+        else opcoes[0]
+    cores["escolhas"][de] = pedido["indice"]
+    cores["pedido"] = None
+    return True, "", pedido
+
+def _validar_cor_presets_perfil(dados, uid, perfil,
+                                provedor="google.com"):
+    """(presets|None, motivo) pra cor_presets na entrada da fila:
+    conta Google so igual ao salvo na pintura; convidado (sem uid
+    ou anonimo) aceita presets validados so pra sala."""
+    if not isinstance(dados, dict) or "cor_presets" not in dados:
+        return None, ""
+    presets = _validar_presets(dados.get("cor_presets"))
+    if presets is None:
+        return None, "cor_presets_invalidos"
+    if uid and provedor == "google.com" \
+            and presets != _presets_do_perfil(perfil):
+        return None, "cor_presets_divergentes"
+    return presets, ""
+
+async def _validar_cor_presets_entrada(dados, uid,
+                                       provedor="google.com"):
+    """Idem pra criar/entrar (sem perfil publico ainda: confere
+    na pintura salva do servidor)."""
+    if not isinstance(dados, dict) or "cor_presets" not in dados:
+        return None, ""
+    presets = _validar_presets(dados.get("cor_presets"))
+    if presets is None:
+        return None, "cor_presets_invalidos"
+    if uid and provedor == "google.com":
+        pintura = await asyncio.to_thread(_pintura_do_uid_sync, uid)
+        if presets != pintura["presets"]:
+            return None, "cor_presets_divergentes"
+    return presets, ""
+
+async def _erro_cor(ws, sala, indice, motivo):
+    await enviar(ws, {"tipo": "cor_erro", "motivo": motivo,
+                      "mensagem": _mensagem_cor(motivo)})
+    if sala is not None and indice in (0, 1) and sala.get("iniciou"):
+        await enviar(ws, _cor_payload_para(sala, indice))
+
+async def _tratar_cor(ws, estado, dados):
+    codigo = estado.get("codigo")
+    sala = salas.get(codigo) if codigo else None
+    meu = None
+    if sala is not None:
+        for i, jogador in enumerate(sala["jogadores"]):
+            if jogador is ws:
+                meu = i
+    tipo = dados.get("tipo")
+    if sala is None or meu is None:
+        await _erro_cor(ws, None, None, "sem_partida")
+        return
+    nome = (sala["perfis"][meu] or {}).get("nome", "Jogador")
+    if tipo == "cor_presets":
+        presets = _validar_presets(dados.get("presets"))
+        if presets is None:
+            await _erro_cor(ws, sala, meu, "cor_presets_invalidos")
+            return
+        uid_assento = sala["uids"][meu]
+        provedor_assento = (sala.get("provedores")
+                            or ["", ""])[meu]
+        if dados.get("token"):
+            identidade = await asyncio.to_thread(
+                validar_identidade, dados["token"])
+            if not identidade or (uid_assento
+                                  and identidade["uid"] != uid_assento):
+                await _erro_cor(ws, sala, meu, "sem_login")
+                return
+            _registrar_identidade(estado, identidade)
+            uid_assento = uid_assento or identidade["uid"]
+            provedor_assento = identidade.get("provedor", "")
+        if uid_assento and provedor_assento == "google.com":
+            pintura = await asyncio.to_thread(
+                _pintura_do_uid_sync, uid_assento)
+            if presets != pintura["presets"]:
+                await _erro_cor(
+                    ws, sala, meu, "cor_presets_divergentes")
+                return
+        if not sala["iniciou"]:
+            sala.setdefault("cor_presets_pendentes", [None, None])
+            sala["cor_presets_pendentes"][meu] = presets
+            await enviar(ws, {"tipo": "cor_presets_ok",
+                              "presets": presets,
+                              "aguardando_oponente": True})
+            return
+        cores = _inicializar_cores_sala(codigo, sala)
+        if cores.get("final"):
+            await _erro_cor(ws, sala, meu, "cor_finalizada")
+            return
+        if cores["confirmados"][meu]:
+            await _erro_cor(ws, sala, meu, "cor_travada")
+            return
+        antigos = cores["presets"][meu]
+        escolha_antiga = cores["escolhas"][meu]
+        cores["presets"][meu] = presets
+        cores["pedido"] = None
+        if _cor_do_lado(cores, meu) == _cor_do_lado(cores, 1 - meu):
+            novo = _indice_cor_diferente(
+                cores, meu, _cor_do_lado(cores, 1 - meu))
+            if novo is not None:
+                cores["escolhas"][meu] = novo
+            elif cores["confirmados"][1 - meu]:
+                cores["presets"][meu] = antigos
+                cores["escolhas"][meu] = escolha_antiga
+                await _erro_cor(ws, sala, meu, "mesma_cor")
+                return
+        await _enviar_cor_estado(codigo, sala)
+        return
+    if not sala["iniciou"]:
+        await _erro_cor(ws, sala, meu, "aguardando_oponente")
+        return
+    cores = _inicializar_cores_sala(codigo, sala)
+    if tipo == "cor_estado":
+        await enviar(ws, _cor_payload_para(sala, meu))
+    elif tipo == "cor_escolher":
+        ok, motivo = _cor_escolher_estado(
+            cores, meu, dados.get("indice"))
+        if ok:
+            await _enviar_cor_estado(codigo, sala)
+        else:
+            await _erro_cor(ws, sala, meu, motivo)
+    elif tipo == "cor_pedir":
+        ok, motivo = _cor_pedir_estado(
+            cores, meu, dados.get("indice"), nome)
+        if not ok:
+            await _erro_cor(ws, sala, meu, motivo)
+            return
+        outro_ws = sala["jogadores"][1 - meu]
+        if outro_ws is not None:
+            await enviar(outro_ws, {
+                "tipo": "cor_pedido", "nome": nome,
+                "de_nome": nome, "cor": cores["pedido"]["cor"],
+                "indice": cores["pedido"]["indice"]})
+        await _enviar_cor_estado(codigo, sala)
+    elif tipo == "cor_pedido_responder":
+        aceita = dados.get("aceita") is True
+        ok, motivo, pedido = _cor_responder_pedido_estado(
+            cores, meu, aceita)
+        if not ok:
+            await _erro_cor(ws, sala, meu, motivo)
+            if pedido and motivo == "mesma_cor":
+                await _enviar_cor_estado(codigo, sala)
+            return
+        if not aceita and pedido:
+            outro_ws = sala["jogadores"][pedido["de"]]
+            if outro_ws is not None:
+                await enviar(outro_ws, {
+                    "tipo": "cor_pedido_recusado", "nome": nome,
+                    "de_nome": nome, "cor": pedido["cor"]})
+        await _enviar_cor_estado(codigo, sala)
+    elif tipo == "cor_confirmar":
+        ok, motivo = await _confirmar_cor(codigo, sala, meu)
+        if not ok:
+            await _erro_cor(ws, sala, meu, motivo)
+
 
 # --- Motor do bot: material + posicional, alfa-beta ---
 _VALOR_PECA_MOTOR = {chess.PAWN: 100, chess.KNIGHT: 320,
@@ -3419,6 +4457,10 @@ async def _loop_bot(codigo):
                 return
             bot = sala["bot"]
             indice = bot["indice"]
+            if not _cores_finalizadas(sala):
+                _inicializar_cores_sala(codigo, sala)
+                await asyncio.sleep(0.15)
+                continue
             turno_bot = sala["tabuleiro"].turn == (
                 chess.WHITE if indice == 0 else chess.BLACK)
             if not turno_bot:
@@ -3578,20 +4620,6 @@ def _consumir_credito_bot_ranqueada(uid, partida_id):
         return True, ""
     return False, "teto_diario"
 
-def _aplicar_teto_bot_ranqueada(detalhe):
-    """Capa pontos positivos contra bot em
-    BOT_RANQUEADA_TETO_PONTOS, mantendo base+bonus+ajuste==total.
-    Derrota credita normal (sem teto)."""
-    if detalhe["resultado"] == "derrota":
-        return detalhe
-    if detalhe["total"] <= BOT_RANQUEADA_TETO_PONTOS:
-        return detalhe
-    excesso = detalhe["total"] - BOT_RANQUEADA_TETO_PONTOS
-    detalhe = dict(detalhe)
-    detalhe["ajuste_resultado"] -= excesso
-    detalhe["total"] = BOT_RANQUEADA_TETO_PONTOS
-    return detalhe
-
 # --- Lance compartilhado (humano e bot) ---
 async def _aplicar_lance(codigo, sala, indice, de_bruto, para_bruto,
                          nome_promocao):
@@ -3604,6 +4632,10 @@ async def _aplicar_lance(codigo, sala, indice, de_bruto, para_bruto,
         return "Partida encerrada"
     if not sala["iniciou"]:
         return "O oponente ainda não entrou"
+    if not _cores_finalizadas(sala):
+        _inicializar_cores_sala(codigo, sala)
+        await _enviar_cor_estado(codigo, sala)
+        return "Escolhe e confirma a cor antes do primeiro lance"
     if tabuleiro.turn != (chess.WHITE if indice == 0 else chess.BLACK):
         return "Não é o teu turno"
     try:
@@ -3781,6 +4813,7 @@ async def _aceitar_revanche(codigo_antigo, sala_antiga):
     if bot:
         _cancelar_bot(sala_antiga)
     # Lados novos: quem era brancas vira pretas e vice-versa.
+    cores_antigas = sala_antiga.get("cores") or {}
     lados = []
     for novo_indice, velho_indice in enumerate((1, 0)):
         ws_lado = sala_antiga["jogadores"][velho_indice]
@@ -3789,6 +4822,8 @@ async def _aceitar_revanche(codigo_antigo, sala_antiga):
             "perfil": sala_antiga["perfis"][velho_indice],
             "provedor": (sala_antiga.get("provedores")
                          or ["", ""])[velho_indice],
+            "cor_presets": (cores_antigas.get("presets")
+                            or [None, None])[velho_indice],
             "estado": conexoes.get(ws_lado) if ws_lado else None})
     modo = "classico" if sala_antiga.get("classico") else "casual"
     novo_bot = None
@@ -3800,7 +4835,9 @@ async def _aceitar_revanche(codigo_antigo, sala_antiga):
         bot=novo_bot)
     if modo != "classico":
         sala["classico"] = False
+    _inicializar_cores_sala(codigo, sala)
     # Sala antiga sai de cena (os dois ja estao na nova).
+    _cancelar_cores(sala_antiga)
     salas.pop(codigo_antigo, None)
     for i, lado in enumerate(lados):
         if lado["ws"] is None:
@@ -3818,6 +4855,7 @@ async def _aceitar_revanche(codigo_antigo, sala_antiga):
             "token_retomada": _emitir_token_retomada(sala, i),
             "janela_retomada_seg": JANELA_RETOMADA_SEG,
             **info_sala(sala, i)})
+    await _enviar_cor_estado(codigo, sala)
     if novo_bot:
         novo_bot["tarefa"] = asyncio.create_task(_loop_bot(codigo))
 
@@ -3826,6 +4864,11 @@ def _finalizar_abandono(sala, saiu):
     """Abandono ranqueado: derrota de quem saiu, vitoria de quem
     ficou, credito dos dois (idempotente por partida)."""
     if sala.get("ranqueada_creditada") or sala["encerrada"]:
+        return False
+    if not _cores_finalizadas(sala):
+        # Ainda escolhendo cor: partida nao liberou, sem credito.
+        sala["encerrada"] = True
+        _cancelar_cores(sala)
         return False
     sala["ranqueada_creditada"] = True
     sala["encerrada"] = True
@@ -3857,7 +4900,9 @@ async def _encerrar_gracioso():
     for sala in list(salas.values()):
         _cancelar_bot(sala)
         if not sala.get("ranqueada") or not sala["iniciou"] \
-                or sala["encerrada"] or sala.get("ranqueada_creditada"):
+                or sala["encerrada"] or sala.get("ranqueada_creditada") \
+                or not _cores_finalizadas(sala):
+            _cancelar_cores(sala)
             continue
         sala["ranqueada_creditada"] = True
         sala["encerrada"] = True
@@ -3898,10 +4943,15 @@ async def _finalizar_ranqueada(sala, resultados):
     for i in (0, 1):
         if not uids[i]:
             continue  # lado do bot: nada a creditar nem avisar
-        detalhe = calcular_pontos_ranqueada(
+        detalhe_base = calcular_pontos_ranqueada(
             sala["capturas"][i], sala["capturas"][1 - i], resultados[i])
-        if contra_bot:
-            detalhe = _aplicar_teto_bot_ranqueada(detalhe)
+        # Exibicao sem credito (teto diario/par): teto pelo nivel
+        # do perfil do pareamento. Com credito, a transacao
+        # recalcula pelo nivel real antes de creditar e devolve o
+        # detalhe final (abaixo).
+        detalhe = aplicar_teto_patente(
+            detalhe_base, indice_patente=(sala["perfis"][i] or {}).get(
+                "patente_indice", 0))
         if teto_par:
             credito = {"creditado": False, "motivo": "teto_par_dia",
                        "pontos_antes": None, "pontos_totais": None,
@@ -3917,7 +4967,11 @@ async def _finalizar_ranqueada(sala, resultados):
         else:
             credito = await asyncio.to_thread(
                 creditar_ranqueada, uids[i], sala["partida_id"],
-                sala["perfis"][i], resultados[i], detalhe["total"])
+                sala["perfis"][i], resultados[i], detalhe["total"],
+                detalhe_base)
+            detalhe_credito = credito.pop("detalhe", None)
+            if detalhe_credito is not None:
+                detalhe = detalhe_credito
         print("ranqueada", sala["partida_id"][:8], resultados[i],
               "total", detalhe["total"], "creditado",
               credito.get("creditado"), credito.get("motivo", ""),
@@ -3964,7 +5018,8 @@ async def _recompensar(ws, uid, partida_id, origem, resultado, dificuldade="medi
 #  eventos, evento_coletar, missoes, missao_coletar, heartbeat,
 #  gacha_info, gacha_girar, amigos, amigo_pedir, amigo_responder,
 #  amigo_remover, amigo_cancelar_pedido, amigo_convidar, amigo_aceitar_convite,
-#  amigo_recusar_convite, amigo_cancelar_convite, correio,
+#  amigo_recusar_convite, amigo_cancelar_convite, foto_equipar,
+#  pintura_salvar, correio,
 #  correio_coletar, correio_coletar_tudo, correio_excluir,
 #  correio_ler, preload. preload = pre-carga do lobby numa chamada
 #  so: dados={eventos:{categorias,eventos}, missoes:{nivel,xp,
@@ -4057,6 +5112,7 @@ MENSAGENS_MOTIVO = {
     "foto_google_indisponivel":
         "Vincule sua conta ao Google pra usar a foto do Google.",
     "skin_nao_possui": "Você ainda não tem essa skin.",
+    "pintura_invalida": "Pintura inválida.",
 }
 
 def _sis(ok, motivo="", mensagem="", dados=None, carteira=None,
@@ -5138,7 +6194,10 @@ def _xp_pontos_lote(sa, uids):
                             "skins": None,
                             "foto": (anterior.get("foto")
                                      if anterior is not _CACHE_MISS
-                                     else None)},
+                                     else None),
+                            "pintura": (anterior.get("pintura")
+                                        if anterior is not _CACHE_MISS
+                                        else None)},
                            CACHE_PERFIL_PUB_TTL)
     return saida
 
@@ -5149,6 +6208,8 @@ def _dados_amigos(sa, uid, listas=None):
     xp_pontos = _xp_pontos_lote(
         sa, [u for u, _ in amigos_crus + pedidos_crus])
     fotos = _resolver_fotos_lote(
+        sa, [u for u, _ in amigos_crus + pedidos_crus])
+    pinturas = _pinturas_lote(
         sa, [u for u, _ in amigos_crus + pedidos_crus])
     def item(outro_uid, campos, extra):
         xp, pontos = xp_pontos.get(outro_uid, (0, 0))
@@ -5162,7 +6223,11 @@ def _dados_amigos(sa, uid, listas=None):
                  "patente_indice": patente["indice"],
                  "online": _uid_online(outro_uid),
                  "em_partida": _uid_em_partida(outro_uid),
-                 "foto": fotos.get(outro_uid, _foto_padrao())}
+                 "foto": fotos.get(outro_uid, _foto_padrao()),
+                 "pintura": pinturas.get(outro_uid,
+                                         _pintura_padrao()),
+                 "presets": list(pinturas.get(
+                     outro_uid, _pintura_padrao())["presets"])}
         dados.update(extra)
         return dados
     amigos = [item(outro_uid, campos,
@@ -5647,6 +6712,8 @@ def _estado_conta(sa, uid, reserva):
              "foto_google_disponivel": bool(
                  _url_foto_google_valida(
                      reserva.get("foto_google")))}
+    dados["pintura"] = _pintura_do_uid(sa, uid)
+    dados["presets"] = list(dados["pintura"]["presets"])
     return _sis(True, dados=dados,
                 carteira=carteira_publica(carteira))
 
@@ -5677,6 +6744,8 @@ def _preload(sa, uid, reserva):
         "foto_google_disponivel": bool(
             _url_foto_google_valida(reserva.get("foto_google"))),
     }
+    dados["pintura"] = _pintura_do_uid(sa, uid)
+    dados["presets"] = list(dados["pintura"]["presets"])
     return _sis(True, dados=dados,
                 carteira=carteira_publica(carteira))
 
@@ -5734,6 +6803,8 @@ def _executar_sistema_sync(uid, reserva, acao, dados):
             return _sis(True, dados=_dados_amigos(sa, uid))
         if acao == "foto_equipar":
             return _equipar_foto(sa, uid, reserva, dados)
+        if acao == "pintura_salvar":
+            return _salvar_pintura(sa, uid, dados)
         if acao in ("amigo_pedir", "amigo_responder", "amigo_remover",
                     "amigo_cancelar_pedido"):
             perfil = _perfil_registrado(sa, uid, reserva)
@@ -5839,8 +6910,10 @@ async def _tratar_sistema(ws, estado, dados):
             _remover_presenca(ws, estado)  # presenca era do uid velho
         uid = identidade["uid"]
         estado["uid"] = uid
-        estado["provedor"] = identidade["provedor"]
-        estado["foto_google"] = identidade.get("foto_google", "")
+        _registrar_identidade(
+            estado, identidade,
+            agendar_foto=acao not in (
+                "estado_conta", "preload", "foto_equipar"))
     if not uid:
         if acao == "gacha_info":
             await _responder_sistema(
@@ -5860,6 +6933,11 @@ async def _tratar_sistema(ws, estado, dados):
                "genero": estado.get("genero", "M"),
                "provedor": estado.get("provedor", ""),
                "foto_google": estado.get("foto_google", "")}
+    if acao not in ("estado_conta", "preload", "foto_equipar"):
+        # Presenca/sistema tambem sincroniza a claim (ex.: abrir
+        # amigos): estado/preload sincronizam direto no sync.
+        _agendar_sincronizacao_foto(
+            uid, reserva["provedor"], reserva["foto_google"])
     async def executar():
         if acao in ACOES_CONVITE:
             motivo = await asyncio.to_thread(_checar_acesso, uid)
@@ -5932,7 +7010,8 @@ async def _executar_convite(ws, estado, uid, acao, dados):
                 sa, uid, {"nome": estado.get("nome", ""),
                           "genero": estado.get("genero", "M")})
             return outro_uid, outro_nome, outro_genero, \
-                amizade is not None, perfil, _foto_do_uid(sa, uid)
+                amizade is not None, perfil, _foto_do_uid(sa, uid), \
+                _pintura_do_uid(sa, uid)
         try:
             prep = await asyncio.to_thread(preparar)
         except Exception as e:
@@ -5942,7 +7021,12 @@ async def _executar_convite(ws, estado, uid, acao, dados):
             return _sis(False, "nao_encontrado",
                         "Jogador não encontrado com esse nome.")
         outro_uid, outro_nome, outro_genero, eh_amigo, perfil, \
-            minha_foto = prep
+            minha_foto, minha_pintura = prep
+        cor_presets_de, cor_erro = _validar_cor_presets_perfil(
+            dados, uid, {"pintura": minha_pintura},
+            estado.get("provedor", ""))
+        if cor_erro:
+            return _sis(False, cor_erro, _mensagem_cor(cor_erro))
         if outro_uid == uid:
             return _sis(False, "auto_pedido",
                         "Não dá pra convidar você mesmo.")
@@ -5974,7 +7058,8 @@ async def _executar_convite(ws, estado, uid, acao, dados):
         convites[convite_id] = {
             "de_uid": uid, "para_uid": outro_uid,
             "de_nome": perfil["nome"], "de_genero": perfil["genero"],
-            "de_foto": minha_foto,
+            "de_foto": minha_foto, "cor_presets_de": cor_presets_de,
+            "de_provedor": estado.get("provedor", ""),
             "para_nome": outro_nome, "para_genero": outro_genero,
             "expira_em": expira_em, "criado_em": int(agora)}
         asyncio.create_task(_expirar_convite(convite_id))
@@ -6057,26 +7142,43 @@ async def _executar_convite(ws, estado, uid, acao, dados):
         for u, n, g in lados_perfil])
     perfis_convite = {u: perfil for (u, _n, _g), perfil
                       in zip(lados_perfil, perfis_lista)}
+    cor_presets_para, cor_erro = _validar_cor_presets_perfil(
+        dados, uid, perfis_convite[uid], estado.get("provedor", ""))
+    if cor_erro:
+        return _sis(False, cor_erro, _mensagem_cor(cor_erro))
     de_brancas = secrets.choice([True, False])
     lados = [  # [brancas, pretas]
         {"ws": ws_de, "uid": convite["de_uid"],
+         "cor_presets": convite.get("cor_presets_de"),
          "nome": convite["de_nome"], "genero": convite["de_genero"]},
         {"ws": ws_para, "uid": uid,
+         "cor_presets": cor_presets_para,
          "nome": convite["para_nome"], "genero": convite["para_genero"]}]
     if not de_brancas:
         lados.reverse()
     codigo = novo_codigo()
-    sala = {"jogadores": [lados[0]["ws"], lados[1]["ws"]],
+    sala = {"codigo": codigo,
+            "jogadores": [lados[0]["ws"], lados[1]["ws"]],
             "perfis": [perfis_convite[lados[0]["uid"]],
                        perfis_convite[lados[1]["uid"]]],
             "uids": [lados[0]["uid"], lados[1]["uid"]],
-            "provedores": ["", ""],
+            "cores": None,
+            "cor_presets_pendentes": [lados[0].get("cor_presets"),
+                                      lados[1].get("cor_presets")],
+            "provedores": [
+                convite.get("de_provedor", "")
+                if lados[0]["uid"] == convite["de_uid"]
+                else estado.get("provedor", ""),
+                estado.get("provedor", "")
+                if lados[1]["uid"] == uid
+                else convite.get("de_provedor", "")],
             "ranqueada": False, "classico": False, "bot": None,
             "revanche": None, "abandono": False, "capturas": [[], []],
             "partida_id": secrets.token_hex(16),
             "recompensada": False, "tabuleiro": chess.Board(),
             "iniciou": True, "encerrada": False}
     salas[codigo] = sala
+    _inicializar_cores_sala(codigo, sala)
     pushes = []
     minha_cor = None
     for i, lado in enumerate(lados):
@@ -6095,6 +7197,9 @@ async def _executar_convite(ws, estado, uid, acao, dados):
             "token_retomada": _emitir_token_retomada(sala, i),
             "janela_retomada_seg": JANELA_RETOMADA_SEG,
             **info_sala(sala, i)}))
+    for i, lado in enumerate(lados):
+        pushes.append(("ws", lado["ws"],
+                       _cor_payload_para(sala, i)))
     return _sis(True, dados={"convite_id": convite_id,
                              "codigo": codigo, "cor": minha_cor},
                 pushes=pushes)
