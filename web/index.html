@@ -125,10 +125,168 @@ body {
 #status-progress::-moz-progress-bar { background: linear-gradient(90deg, #8a5fc0, #d9b45b); }
 </style>
 <script>
-try { fetch('saude', {cache: 'no-store'}).catch(function () {}); } catch (e) {}
-if ('serviceWorker' in navigator) {
-	navigator.serviceWorker.register('sw.js').catch(function () {});
+/*cl-autoupdate-inicio*/
+(function () {
+'use strict';
+var CHAVE_VERSAO = 'cl_autoupdate_versao';
+var CHAVE_QUANDO = 'cl_autoupdate_quando';
+var JANELA_MS = 60000;
+var TEXTO_AVISO = 'Atualização encontrada, instalando...';
+
+function criarAutoUpdate(deps) {
+  var detectadaNoLoad = false;
+  var recarregou = false;
+  var versaoAtual = null;  // versão do controlador no boot
+  function ler(chave) {
+    if (!deps.storage) return null;
+    try { return deps.storage.getItem(chave); } catch (e) { return null; }
+  }
+  function gravar(chave, valor) {
+    if (!deps.storage) return;
+    try { deps.storage.setItem(chave, valor); } catch (e) {}
+  }
+  return {
+    // Versão que já controlava a página quando ela abriu.
+    definirVersaoAtual: function (versao) { versaoAtual = versao; },
+    // updatefound/waiting/installing durante a checagem do load.
+    atualizacaoEncontrada: function () {
+      if (!deps.tinhaControlador) return;  // 1ª visita: instala quieto
+      detectadaNoLoad = true;
+      deps.mostrarAviso(TEXTO_AVISO);
+    },
+    // controllerchange: SW novo assumiu (skipWaiting+claim).
+    controladorMudou: function (novoControlador) {
+      if (!deps.tinhaControlador || !detectadaNoLoad || recarregou)
+        return Promise.resolve(false);
+      return Promise.resolve(deps.pedirVersao(novoControlador))
+        .catch(function () { return null; })
+        .then(function (versaoNova) {
+          if (recarregou) return false;
+          if (versaoNova) {
+            // Mesma versão (a que já rodava ou pra qual já
+            // recarregamos nesta aba): nunca loop.
+            if (versaoNova === versaoAtual) return false;
+            if (versaoNova === ler(CHAVE_VERSAO)) return false;
+            gravar(CHAVE_VERSAO, versaoNova);
+          } else {
+            // SW não respondeu a versão: guard pelo relógio.
+            var quando = parseInt(ler(CHAVE_QUANDO) || '0', 10);
+            if (quando && deps.agora() - quando < JANELA_MS)
+              return false;
+          }
+          gravar(CHAVE_QUANDO, String(deps.agora()));
+          recarregou = true;
+          deps.mostrarAviso(TEXTO_AVISO);
+          deps.recarregar();
+          return true;
+        });
+    }
+  };
 }
+window.__clCriarAutoUpdate = criarAutoUpdate;
+
+try { fetch('saude', {cache: 'no-store'}).catch(function () {}); } catch (e) {}
+if (!('serviceWorker' in navigator)) return;
+
+function storageUsavel() {
+  try {
+    var s = window.sessionStorage;
+    var teste = '__cl_autoupdate_teste__';
+    s.setItem(teste, '1');
+    s.removeItem(teste);
+    return s;
+  } catch (e) { return null; }
+}
+function mostrarAviso(texto) {
+  function por() {
+    if (!document.body) return false;
+    var el = document.getElementById('cl-update-aviso');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'cl-update-aviso';
+      el.setAttribute('role', 'status');
+      el.style.cssText = 'position:fixed;top:0;left:0;right:0;'
+        + 'z-index:99999;padding:12px 16px;text-align:center;'
+        + 'background:#2a1a4a;color:#f5d98e;'
+        + "font-family:Georgia,'Times New Roman',serif;"
+        + 'font-size:clamp(15px,3.6vw,20px);'
+        + 'border-bottom:2px solid #d9b45b;';
+      document.body.appendChild(el);
+    }
+    el.textContent = texto;
+    var load = document.getElementById('cl-loading-texto');
+    if (load) load.textContent = texto;
+    return true;
+  }
+  // Boot roda no <head>: body pode ainda não existir.
+  if (!por())
+    document.addEventListener('DOMContentLoaded', por);
+}
+function pedirVersao(controlador) {
+  return new Promise(function (res) {
+    if (!controlador || !controlador.postMessage
+        || typeof MessageChannel === 'undefined') return res(null);
+    var canal = new MessageChannel();
+    var feito = false;
+    canal.port1.onmessage = function (ev) {
+      if (feito) return;
+      feito = true;
+      res((ev.data && ev.data.versao) || null);
+    };
+    setTimeout(function () {
+      if (!feito) { feito = true; res(null); }
+    }, 1500);
+    try {
+      controlador.postMessage({tipo: 'cl-versao'}, [canal.port2]);
+    } catch (e) { if (!feito) { feito = true; res(null); } }
+  });
+}
+
+var tinhaControlador = !!navigator.serviceWorker.controller;
+var autoUpdate = criarAutoUpdate({
+  tinhaControlador: tinhaControlador,
+  storage: storageUsavel(),
+  agora: function () { return Date.now(); },
+  recarregar: function () { window.location.reload(); },
+  mostrarAviso: mostrarAviso,
+  pedirVersao: pedirVersao
+});
+if (tinhaControlador)
+  pedirVersao(navigator.serviceWorker.controller)
+    .then(autoUpdate.definirVersaoAtual);
+navigator.serviceWorker.addEventListener('controllerchange',
+  function () {
+    autoUpdate.controladorMudou(navigator.serviceWorker.controller);
+  });
+
+function vigiarWorker(worker) {
+  if (!worker) return;
+  autoUpdate.atualizacaoEncontrada();
+  worker.addEventListener('statechange', function () {
+    if (worker.state === 'installed' && tinhaControlador)
+      autoUpdate.atualizacaoEncontrada();
+  });
+}
+navigator.serviceWorker.register('sw.js', {updateViaCache: 'none'})
+  .then(function (registro) {
+    registro.addEventListener('updatefound', function () {
+      vigiarWorker(registro.installing);
+    });
+    // Update já esperando de uma visita anterior: avisa e manda
+    // ativar agora (skipWaiting via mensagem; o install do SW
+    // novo também chama skipWaiting sozinho).
+    if (registro.waiting && tinhaControlador) {
+      autoUpdate.atualizacaoEncontrada();
+      registro.waiting.postMessage({tipo: 'cl-skip-waiting'});
+    } else if (registro.installing && tinhaControlador) {
+      vigiarWorker(registro.installing);
+    }
+    // Checagem explícita de versão nova neste load.
+    return registro.update().catch(function () {});
+  })
+  .catch(function () {});
+})();
+/*cl-autoupdate-fim*/
 </script>
 </head>
 	<body>
@@ -151,7 +309,7 @@ if ('serviceWorker' in navigator) {
 
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":10306112,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":12294140,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 

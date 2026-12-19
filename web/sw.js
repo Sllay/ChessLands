@@ -5,20 +5,25 @@
 // Cache-Control: no-cache sem ETag/Last-Modified, TODA visita
 // rebaixava wasm.gz (9,5 MB) + pck (4,7 MB) inteiros — era isso
 // que levava 25-30s até o menu em rede móvel.
-// Versão nova continua entrando: 1003b71019a6 é o hash de conteúdo
+// Versão nova continua entrando: de036f646cf1 é o hash de conteúdo
 // do build (montar-web.py); build novo = sw.js diferente = o
 // navegador instala o SW novo, que precacheia o shell pequeno,
 // apaga o cache velho no activate e baixa wasm/pck novos na
-// primeira visita da versão. Na visita da troca o jogador pode
-// abrir a versão anterior inteira (consistente) e a nova na
-// seguinte — nunca metade de cada.
+// primeira visita da versão. AUTO-UPDATE (cliente em
+// montar-web.py): no load a página chama registration.update(),
+// avisa "Atualização encontrada, instalando..." e, quando este
+// SW assume (skipWaiting no install + clients.claim no
+// activate), o controllerchange recarrega a página uma vez
+// ainda na tela de load — nunca metade velha/metade nova, e
+// nunca em loop (guard de versão em sessionStorage; a versão
+// deste SW vai na resposta da mensagem 'cl-versao' abaixo).
 // Cuidado com o wasm: o servidor manda index.wasm.gz com
 // Content-Encoding gzip; o navegador entrega o corpo JÁ
 // descomprimido pro fetch, então ao guardar no cache removemos
 // content-encoding/content-length, senão o cache serviria corpo
 // puro com cabeçalho gzip e o jogo não abria offline.
-// 1003b71019a6 é carimbado pelo web-build/montar-web.py a cada build.
-const CACHE = 'chesslands-1003b71019a6';
+// de036f646cf1 é carimbado pelo web-build/montar-web.py a cada build.
+const CACHE = 'chesslands-de036f646cf1';
 // Precache só do shell pequeno: wasm/pck entram no cache pelo
 // fetch do próprio engine (precachear aqui baixaria 14 MB em
 // paralelo com o engine na primeira visita, dobrando a espera).
@@ -45,6 +50,22 @@ self.addEventListener('install', (evento) => {
 			.then((cache) => cache.addAll(SHELL))
 			.then(() => self.skipWaiting())
 	);
+});
+
+// Mensagens da página (auto-update no load, montar-web.py):
+// 'cl-versao' responde a versão deste SW (nome do cache, com o
+// hash do build) pra página não recarregar pra mesma versão;
+// 'cl-skip-waiting' ativa já um SW que ficou esperando de uma
+// visita anterior (o install abaixo também chama skipWaiting,
+// então isto é só pra destravar o estado waiting antigo).
+self.addEventListener('message', (evento) => {
+	const tipo = evento.data && evento.data.tipo;
+	if (tipo === 'cl-versao') {
+		const porta = evento.ports && evento.ports[0];
+		if (porta) porta.postMessage({ versao: CACHE });
+	} else if (tipo === 'cl-skip-waiting') {
+		self.skipWaiting();
+	}
 });
 
 self.addEventListener('activate', (evento) => {
