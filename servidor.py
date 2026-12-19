@@ -3773,7 +3773,7 @@ def _cancelar_bot(sala):
 # cor_estado/cor_final. Singleplayer nao passa por aqui.
 # DESATIVADA 2026-12-19 (Badking): visual atual, sem escolha
 # de cor, lance liberado direto. Religar junto do cliente.
-PINTURA_ATIVA = False
+PINTURA_ATIVA = True  # so Dama/Torre classicas no cliente
 COR_PRAZO_SEG = 15.0
 COR_BOT_DELAY_MIN_SEG = 0.8
 COR_BOT_DELAY_MAX_SEG = 1.8
